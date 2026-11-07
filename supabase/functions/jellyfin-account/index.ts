@@ -188,14 +188,14 @@ async function signup(body: Record<string, string>, ipHash: string) {
   if (!createRes.ok) {
     return await fail(502, "Couldn't create the account.", `POST /Users/New ${createRes.status}: ${await createRes.text()}`);
   }
-  const user: { Id: string; Policy: Record<string, unknown> } = await createRes.json();
+  const user: { Id: string; Policy: Record<string, unknown>; Configuration: Record<string, unknown> } = await createRes.json();
 
   const rollback = async (message: string, detail: string) => {
     await jf(`/Users/${user.Id}`, { method: "DELETE" });
     return await fail(502, message, detail);
   };
 
-  // Permissions
+  // Permissions — same as the owner's template user "Bayan" (snapshot taken 7 Nov 2026)
   const policyRes = await jf(`/Users/${user.Id}/Policy`, {
     method: "POST",
     body: JSON.stringify({
@@ -204,12 +204,51 @@ async function signup(body: Record<string, string>, ipHash: string) {
       IsHidden: true,
       EnableRemoteAccess: true,
       EnableContentDeletion: false,
+      EnableContentDownloading: false,
+      EnableMediaPlayback: true,
+      EnableAudioPlaybackTranscoding: true,
+      EnableVideoPlaybackTranscoding: true,
+      EnablePlaybackRemuxing: true,
+      ForceRemoteSourceTranscoding: false,
+      EnableSyncTranscoding: true,
+      EnableMediaConversion: true,
+      EnableLiveTvAccess: true,
+      EnableLiveTvManagement: false,
+      EnableSharedDeviceControl: true,
+      EnableRemoteControlOfOtherUsers: false,
+      EnableCollectionManagement: false,
+      EnableSubtitleManagement: false,
+      EnableLyricManagement: false,
+      EnableUserPreferenceAccess: true,
+      SyncPlayAccess: "CreateAndJoinGroups",
+      RemoteClientBitrateLimit: 20000000, // 20 Mbps
+      MaxActiveSessions: 2,
+      LoginAttemptsBeforeLockout: 3,
       EnableAllFolders: LIBRARY_IDS.length === 0,
       EnabledFolders: LIBRARY_IDS,
     }),
   });
   if (!policyRes.ok) {
     return await rollback("Couldn't finish setting up the account.", `Policy ${policyRes.status}: ${await policyRes.text()}`);
+  }
+
+  // Playback/display preferences — same as "Bayan"; English subtitles, forced ones shown automatically
+  const configRes = await jf(`/Users/${user.Id}/Configuration`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...(user.Configuration ?? {}),
+      SubtitleMode: "Default",
+      SubtitleLanguagePreference: "eng",
+      PlayDefaultAudioTrack: true,
+      RememberAudioSelections: true,
+      RememberSubtitleSelections: true,
+      EnableNextEpisodeAutoPlay: true,
+      HidePlayedInLatest: true,
+      DisplayMissingEpisodes: false,
+    }),
+  });
+  if (!configRes.ok) {
+    return await rollback("Couldn't finish setting up the account.", `Configuration ${configRes.status}: ${await configRes.text()}`);
   }
 
   const { error: insErr } = await db.from("jellyfin_accounts").insert({
