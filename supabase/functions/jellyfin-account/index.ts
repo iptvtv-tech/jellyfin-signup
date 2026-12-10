@@ -232,14 +232,15 @@ async function signup(body: Record<string, string>, ipHash: string) {
     return await rollback("Couldn't finish setting up the account.", `Policy ${policyRes.status}: ${await policyRes.text()}`);
   }
 
-  // Playback/display preferences — same as "Bayan"; English subtitles only for foreign audio, forced ones shown automatically
+  // Playback/display preferences — same as "Bayan"; English audio first, English subtitles only for foreign audio, forced ones shown automatically
   const configRes = await jf(`/Users/${user.Id}/Configuration`, {
     method: "POST",
     body: JSON.stringify({
       ...(user.Configuration ?? {}),
       SubtitleMode: "Smart",
       SubtitleLanguagePreference: "eng",
-      PlayDefaultAudioTrack: true,
+      AudioLanguagePreference: "eng",
+      PlayDefaultAudioTrack: false,
       RememberAudioSelections: true,
       RememberSubtitleSelections: true,
       EnableNextEpisodeAutoPlay: true,
