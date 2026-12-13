@@ -11,7 +11,7 @@
 //   JELLYFIN_LIBRARY_IDS  optional, comma-separated library IDs new users can see (unset = all)
 //   BREVO_API_KEY         Brevo → SMTP & API → API Keys
 //   MAIL_FROM             a sender address verified in Brevo, e.g. media@yourdomain.com
-//   MAIL_FROM_NAME        optional, default "Media Server"
+//   MAIL_FROM_NAME        optional, default "Déise Picture House"
 //   PAGE_URL              where the account page lives, e.g. https://you.github.io/jellyfin-join/
 //   ALLOWED_ORIGIN        optional, e.g. https://you.github.io (default "*")
 // SUPABASE_URL and SUPABASE_SECRET_KEYS (or SUPABASE_SERVICE_ROLE_KEY) are provided automatically.
@@ -24,7 +24,7 @@ const JELLYFIN_API_KEY = env("JELLYFIN_API_KEY");
 const LIBRARY_IDS = env("JELLYFIN_LIBRARY_IDS").split(",").map((s) => s.trim()).filter(Boolean);
 const BREVO_API_KEY = env("BREVO_API_KEY");
 const MAIL_FROM = env("MAIL_FROM");
-const MAIL_FROM_NAME = env("MAIL_FROM_NAME", "Media Server");
+const MAIL_FROM_NAME = env("MAIL_FROM_NAME", "Déise Picture House");
 const PAGE_URL = env("PAGE_URL");
 const ALLOWED_ORIGIN = env("ALLOWED_ORIGIN", "*");
 
@@ -266,10 +266,10 @@ async function signup(body: Record<string, string>, ipHash: string) {
       const resetLink = PAGE_URL ? `${PAGE_URL}#forgot` : "";
       await sendEmail(
         email,
-        "Your media server account is ready",
+        "Your Déise Picture House account is ready",
         `<p>Hi ${escapeHtml(username)},</p>
          <p>Your account has been created. You can sign in now:</p>
-         <p><a href="${JELLYFIN_URL}" style="display:inline-block;padding:10px 18px;background:#00a4dc;color:#fff;border-radius:6px;text-decoration:none">Open the media server</a></p>
+         <p><a href="${JELLYFIN_URL}" style="display:inline-block;padding:10px 18px;background:#d6aa52;color:#2a0a0e;font-weight:bold;border-radius:6px;text-decoration:none">Open Déise Picture House</a></p>
          <p><b>Username:</b> ${escapeHtml(username)}<br>
             <b>Server address</b> (for the Jellyfin app on TV, phone or tablet): ${escapeHtml(JELLYFIN_URL)}</p>
          ${resetLink ? `<p>Forgot your password later? Reset it here: <a href="${resetLink}">${escapeHtml(resetLink)}</a></p>` : ""}
@@ -325,11 +325,11 @@ async function requestReset(body: Record<string, string>, ipHash: string) {
     try {
       await sendEmail(
         acct.email,
-        "Reset your media server password",
+        "Reset your Déise Picture House password",
         `<p>Hi ${escapeHtml(acct.username)},</p>
-         <p>Someone asked to reset the password for your media server account.
+         <p>Someone asked to reset the password for your Déise Picture House account.
             Click below to choose a new one. The link works once and expires in ${RESET_TTL_MINUTES} minutes.</p>
-         <p><a href="${link}" style="display:inline-block;padding:10px 18px;background:#00a4dc;color:#fff;border-radius:6px;text-decoration:none">Choose a new password</a></p>
+         <p><a href="${link}" style="display:inline-block;padding:10px 18px;background:#d6aa52;color:#2a0a0e;font-weight:bold;border-radius:6px;text-decoration:none">Choose a new password</a></p>
          <p>If you didn't ask for this, you can ignore this email; your password hasn't changed.</p>`,
       );
     } catch (e) {
