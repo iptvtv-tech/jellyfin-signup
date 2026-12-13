@@ -4,6 +4,7 @@
 //   { action: "signup",        username, email, password, invite }
 //   { action: "request-reset", login }            // username or email
 //   { action: "reset",         token, password }
+//   { action: "rotate-invite", secret }         // monthly job only (pg_cron); emails a new code to INVITE_EMAIL_TO
 //
 // Secrets (supabase secrets set KEY=value):
 //   JELLYFIN_URL          e.g. https://yourname.seedhost.eu/jellyfin  (no trailing slash)
@@ -14,6 +15,8 @@
 //   MAIL_FROM_NAME        optional, default "Déise Picture House"
 //   PAGE_URL              where the account page lives, e.g. https://you.github.io/jellyfin-join/
 //   ALLOWED_ORIGIN        optional, e.g. https://you.github.io (default "*")
+//   INVITE_EMAIL_TO       where the monthly invite code is sent (the owner only)
+//   INVITE_MAX_USES       optional, sign-ups allowed per monthly code (default 10)
 // SUPABASE_URL and SUPABASE_SECRET_KEYS (or SUPABASE_SERVICE_ROLE_KEY) are provided automatically.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -27,6 +30,8 @@ const MAIL_FROM = env("MAIL_FROM");
 const MAIL_FROM_NAME = env("MAIL_FROM_NAME", "Déise Picture House");
 const PAGE_URL = env("PAGE_URL");
 const ALLOWED_ORIGIN = env("ALLOWED_ORIGIN", "*");
+const INVITE_EMAIL_TO = env("INVITE_EMAIL_TO");
+const INVITE_MAX_USES = Math.max(1, Math.min(100, Number(env("INVITE_MAX_USES", "10")) || 10));
 
 const RESET_TTL_MINUTES = 30;
 const MAX_RESETS_PER_HOUR = 3;
@@ -387,6 +392,77 @@ async function reset(body: Record<string, string>) {
   return reply(200, { ok: true, username: acct.username, server: JELLYFIN_URL });
 }
 
+// ─── rotate-invite (monthly) ────────────────────────────────────────
+// Called by the pg_cron job (see migrations/…_monthly_invites.sql) with a random secret that
+// only the database holds. Creates a fresh code and emails it to the owner. The code is never
+// returned in the response, so it doesn't end up in pg_net's response log.
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O or 1/I; 32 letters, so % 32 is unbiased
+
+function newInviteCode() {
+  const b = crypto.getRandomValues(new Uint8Array(8));
+  const s = [...b].map((x) => CODE_ALPHABET[x % 32]).join("");
+  return `DEISE-${s.slice(0, 4)}-${s.slice(4)}`;
+}
+
+function sameText(a: string, b: string) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+async function rotateInvite(body: Record<string, string>) {
+  const given = (body.secret ?? "").trim();
+  const { data: expected, error } = await db.rpc("jellyfin_rotate_secret");
+  if (error || typeof expected !== "string" || !given || !sameText(given, expected)) {
+    return reply(400, { error: "Unknown action." }); // same answer as any unknown action
+  }
+  if (!BREVO_API_KEY || !MAIL_FROM || !INVITE_EMAIL_TO) {
+    await logError("rotate-invite", null, "BREVO_API_KEY, MAIL_FROM or INVITE_EMAIL_TO not set");
+    return reply(500, { error: "Not configured." });
+  }
+
+  const now = new Date();
+  const month = now.toLocaleString("en-GB", { month: "long", year: "numeric", timeZone: "Europe/London" });
+  // Valid until 7 days into next month, so a code handed out on the 30th still works for a week.
+  const expires = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 8));
+  const until = new Date(expires.getTime() - 1).toLocaleString("en-GB", {
+    day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London",
+  });
+
+  let code = "";
+  for (let i = 0; i < 5 && !code; i++) {
+    const c = newInviteCode();
+    const { error: insErr } = await db.from("jellyfin_invites").insert({
+      code: c,
+      note: `monthly ${now.toISOString().slice(0, 7)}`,
+      max_uses: INVITE_MAX_USES,
+      expires_at: expires.toISOString(),
+    });
+    if (!insErr) code = c;
+  }
+  if (!code) {
+    await logError("rotate-invite", null, "could not insert a new code");
+    return reply(500, { error: "Couldn't create a code." });
+  }
+
+  try {
+    await sendEmail(
+      INVITE_EMAIL_TO,
+      `Your Déise Picture House invite code for ${month}`,
+      `<p>Here is this month's invite code:</p>
+       <p style="font-size:24px;font-weight:bold;letter-spacing:2px;font-family:monospace">${code}</p>
+       <p>It allows ${INVITE_MAX_USES} sign-ups and works until ${escapeHtml(until)}.</p>
+       ${PAGE_URL ? `<p>Sign-up page to send with it: <a href="${PAGE_URL}">${escapeHtml(PAGE_URL)}</a></p>` : ""}
+       <p>Only you receive this email. Last month's code keeps working until the 7th, then stops on its own.</p>`,
+    );
+  } catch (e) {
+    await logError("rotate-invite", null, String(e));
+    return reply(500, { error: "Code created but the email failed." });
+  }
+  return reply(200, { ok: true });
+}
+
 // ─── router ─────────────────────────────────────────────────────────
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -401,7 +477,7 @@ Deno.serve(async (req) => {
   }
 
   if (!body || typeof body !== "object") return reply(400, { error: "Invalid request." });
-  for (const k of ["username", "email", "password", "invite", "login", "token"] as const) {
+  for (const k of ["username", "email", "password", "invite", "login", "token", "secret"] as const) {
     if (body[k] !== undefined && typeof body[k] !== "string") return reply(400, { error: "Invalid request." });
   }
   const ipHash = await sha256(`${clientIp(req)}:jellyfin-signup`);
@@ -417,6 +493,8 @@ Deno.serve(async (req) => {
         return await requestReset(body, ipHash);
       case "reset":
         return await reset(body);
+      case "rotate-invite":
+        return await rotateInvite(body);
       default:
         return reply(400, { error: "Unknown action." });
     }
