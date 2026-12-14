@@ -344,7 +344,7 @@ async function home(m: Member) {
 }
 
 // ─── requests board ─────────────────────────────────────────────────
-async function search(m: Member, body: Record<string, unknown>) {
+async function search(_m: Member, body: Record<string, unknown>) {
   const q = clean(body.q, 80);
   if (q.length < 2) return reply(200, { results: [] });
   if (!TMDB_READ_TOKEN) return reply(500, { error: "Requests aren't set up yet." });
