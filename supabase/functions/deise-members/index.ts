@@ -11,6 +11,7 @@
 //   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link
 //   { action: "pick", token, item_id }                 -> toggles the member's house pick on a film or show
 //   { action: "invite", token, friend_name, note }     -> emails the owner an invite request
+//   { action: "notice", token, body, until? } / { action: "notice", token, remove: id }  -> admin only: noticeboard
 //   { action: "tmdb-connect", token }                  -> admin only: start linking the jellyfish TMDb list
 //   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
 // GET ?decide=<id>&key=<key> shows the owner a page with Approve / Decline buttons (POSTed back here),
@@ -333,7 +334,7 @@ async function home(m: Member) {
     server: JELLYFIN_URL,
     featured: shownFeat,
     recent,
-    notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ body: n.body, date: n.created_at })),
+    notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ id: n.id, body: n.body, date: n.created_at, until: n.show_until })),
     requests: requests.filter((r) => !m.is_kid || r.user_id === m.user_id).map((r) => ({
       title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id,
       by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
@@ -490,6 +491,23 @@ ${note ? `<p style="border-left:3px solid #d6aa52;padding-left:10px">${escapeHtm
   return reply(200, { ok: true });
 }
 
+// ─── noticeboard (admins post and remove notices) ──────────────────
+async function notice(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (body.remove !== undefined) {
+    const id = Number(body.remove);
+    if (!Number.isInteger(id)) return reply(400, { error: "Invalid notice." });
+    await db.from("deise_notices").delete().eq("id", id);
+    return reply(200, { ok: true });
+  }
+  const text = clean(body.body, 500);
+  if (text.length < 3) return reply(400, { error: "Write the notice first." });
+  const until = clean(body.until, 10);
+  if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) return reply(400, { error: "Pick a date, or leave it empty." });
+  await db.from("deise_notices").insert({ body: text, show_until: until || null });
+  return reply(200, { ok: true });
+}
+
 // ─── linking the jellyfish TMDb list (admins only, once) ─────────────
 async function tmdbConnect(m: Member) {
   if (!m.is_admin) return reply(403, { error: "Admins only." });
@@ -546,6 +564,7 @@ Deno.serve(async (req) => {
       case "request": return await request(m, body);
       case "pick": return await pick(m, body);
       case "invite": return await invite(m, body);
+      case "notice": return await notice(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
