@@ -8,7 +8,7 @@
 //   { action: "logout", token }
 //   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks
 //   { action: "search", token, q }                    -> TMDb matches for the requests board
-//   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link
+//   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link (media_type movie, tv or collection)
 //   { action: "pick", token, item_id }                 -> toggles the member's house pick on a film or show
 //   { action: "invite", token, friend_name, note }     -> emails the owner an invite request
 //   { action: "notice", token, body, until? } / { action: "notice", token, remove: id }  -> admin only: noticeboard
@@ -283,7 +283,7 @@ async function home(m: Member) {
     featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
     jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
     db.from("deise_notices").select("id, body, created_at, show_until").order("created_at", { ascending: false }).limit(10),
-    db.from("deise_requests").select("id, user_id, user_name, tmdb_id, media_type, title, year, poster_path, status, created_at")
+    db.from("deise_requests").select("id, user_id, user_name, tmdb_id, media_type, title, year, poster_path, status, created_at, parts")
       .order("created_at", { ascending: false }).limit(40),
     db.from("deise_picks").select("item_id, item_name, user_id").limit(2000),
   ]);
@@ -303,7 +303,10 @@ async function home(m: Member) {
     try {
       const lib = await libraryIndex();
       for (const r of requests) {
-        if (r.status === "approved" && lib[`${r.media_type}:${r.tmdb_id}`]) {
+        const arrived = r.media_type === "collection"
+          ? (r.parts ?? []).length > 0 && (r.parts as number[]).every((id) => lib[`movie:${id}`])
+          : !!lib[`${r.media_type}:${r.tmdb_id}`];
+        if (r.status === "approved" && arrived) {
           r.status = "ready";
           await db.from("deise_requests").update({ status: "ready" }).eq("id", r.id);
         }
@@ -338,7 +341,7 @@ async function home(m: Member) {
     recent,
     notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ id: n.id, body: n.body, date: n.created_at, until: n.show_until })),
     requests: requests.filter((r) => !m.is_kid || r.user_id === m.user_id).map((r) => ({
-      title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id,
+      title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id, type: r.media_type,
       by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
     })),
     picks: shownPicks.slice(0, 12),
@@ -355,20 +358,29 @@ async function search(_m: Member, body: Record<string, unknown>) {
   if (!res.ok) return reply(502, { error: "Search isn't working right now." });
   const { results } = await res.json() as { results: Array<Record<string, unknown>> };
   const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
+  const picked = results.filter((r) => r.media_type === "movie" || r.media_type === "tv").slice(0, 8);
+  // Films that belong to a series (e.g. Lethal Weapon) offer "ask for the whole collection"
+  const collections = await Promise.all(picked.map(async (r) => {
+    if (r.media_type !== "movie") return null;
+    const d = await tmdb(`/3/movie/${r.id}?language=en-GB`).then((x) => x.ok ? x.json() : null).catch(() => null) as
+      { belongs_to_collection?: { id: number; name: string } | null } | null;
+    return d?.belongs_to_collection ? { id: d.belongs_to_collection.id, name: clean(d.belongs_to_collection.name, 120) } : null;
+  }));
   return reply(200, {
-    results: results.filter((r) => r.media_type === "movie" || r.media_type === "tv").slice(0, 8).map((r) => {
+    results: picked.map((r, i) => {
       const type = r.media_type as "movie" | "tv";
       return {
         tmdb_id: r.id, media_type: type, title: String(r.title ?? r.name ?? ""),
         year: String(r.release_date ?? r.first_air_date ?? "").slice(0, 4) || null,
-        poster: r.poster_path ?? null, have: !!lib[`${type}:${r.id}`],
+        poster: r.poster_path ?? null, have: !!lib[`${type}:${r.id}`], collection: collections[i],
       };
     }),
   });
 }
 
 async function request(m: Member, body: Record<string, unknown>) {
-  const tmdbId = Number(body.tmdb_id), type = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : null;
+  const tmdbId = Number(body.tmdb_id);
+  const type = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : body.media_type === "collection" ? "collection" : null;
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !type) return reply(400, { error: "Pick a film or show from the search." });
   if (!TMDB_READ_TOKEN || !ADMIN_EMAIL) return reply(500, { error: "Requests aren't set up yet." });
 
@@ -377,17 +389,32 @@ async function request(m: Member, body: Record<string, unknown>) {
   if ((count ?? 0) >= 5) return reply(429, { error: "That's 5 requests today. Try again tomorrow." });
 
   const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
-  if (lib[`${type}:${tmdbId}`]) return reply(409, { error: "Good news: that's already in the Picture House." });
+  if (type !== "collection" && lib[`${type}:${tmdbId}`]) return reply(409, { error: "Good news: that's already in the Picture House." });
 
   const det = await tmdb(`/3/${type}/${tmdbId}?language=en-GB`);
   if (!det.ok) return reply(404, { error: "Couldn't find that title." });
   const d = await det.json() as Record<string, unknown>;
-  const title = clean(d.title ?? d.name, 200), year = String(d.release_date ?? d.first_air_date ?? "").slice(0, 4) || null;
+  let title = clean(d.title ?? d.name, 200), year = String(d.release_date ?? d.first_air_date ?? "").slice(0, 4) || null;
+  let parts: number[] | null = null, missing = 0;
+  if (type === "collection") {
+    // Only films already released; unreleased ones get fetched when Radarr sees them on the list later
+    const today = new Date().toISOString().slice(0, 10);
+    const films = ((d.parts ?? []) as Array<{ id: number; release_date?: string }>)
+      .filter((f) => f.release_date && f.release_date <= today)
+      .sort((a, b) => String(a.release_date).localeCompare(String(b.release_date)));
+    if (!films.length) return reply(404, { error: "That collection has no released films yet." });
+    parts = films.map((f) => f.id);
+    missing = parts.filter((id) => !lib[`movie:${id}`]).length;
+    if (!missing) return reply(409, { error: "Good news: every film in that collection is already in the Picture House." });
+    const y1 = String(films[0].release_date).slice(0, 4), y2 = String(films[films.length - 1].release_date).slice(0, 4);
+    year = y1 === y2 ? y1 : `${y1}–${y2}`;
+    title = clean(`${title} (${films.length} films)`, 200);
+  }
 
   const key = randomToken();
   const { data: row, error } = await db.from("deise_requests").insert({
     user_id: m.user_id, user_name: m.user_name, tmdb_id: tmdbId, media_type: type, title, year,
-    poster_path: typeof d.poster_path === "string" ? d.poster_path : null, decide_hash: await sha256(key),
+    poster_path: typeof d.poster_path === "string" ? d.poster_path : null, decide_hash: await sha256(key), parts,
   }).select("id").single();
   if (error) {
     if (error.code === "23505") return reply(409, { error: "Someone has already asked for that one." });
@@ -396,22 +423,27 @@ async function request(m: Member, body: Record<string, unknown>) {
 
   const link = `${DECIDE_PAGE}?id=${row.id}&key=${key}`;
   await sendEmail(ADMIN_EMAIL, `Request: ${title}${year ? ` (${year})` : ""} from ${m.user_name}`, emailShell(`
-<p><b>${escapeHtml(m.user_name)}</b> asked for <b>${escapeHtml(title)}</b>${year ? ` (${escapeHtml(year)})` : ""}, a ${type === "tv" ? "TV show" : "film"}.</p>
+<p><b>${escapeHtml(m.user_name)}</b> asked for <b>${escapeHtml(title)}</b>${year ? ` (${escapeHtml(year)})` : ""}, ${type === "collection" ? `a film collection: ${missing} of its films aren't in the Picture House yet` : type === "tv" ? "a TV show" : "a film"}.</p>
 <p><a href="https://www.themoviedb.org/${type}/${tmdbId}" style="color:#f0d48a">See it on TMDb</a></p>
 <p><a href="${link}" style="display:inline-block;background:#d6aa52;color:#2a0a0e;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Approve or decline</a></p>
 <p style="font-size:13px;color:#d9c3a0">Approving adds it to the jellyfish list, and Radarr or Sonarr fetch it as usual.</p>`));
   return reply(200, { ok: true });
 }
 
-async function addToList(tmdbId: number, type: string) {
+// A film or show goes on the list as itself; a collection adds each of its films not yet in the library
+async function addToList(tmdbId: number, type: string, parts: number[] | null = null) {
   const token = await getSetting<string>("tmdb_list_token"), listId = await getSetting<string>("tmdb_list_id");
   if (!token || !listId) throw new Error("The jellyfish list isn't linked yet");
-  const res = await tmdb(`/4/list/${encodeURIComponent(listId)}/items`, {
-    method: "POST", body: JSON.stringify({ items: [{ media_type: type, media_id: tmdbId }] }),
-  }, token);
+  let items = [{ media_type: type, media_id: tmdbId }];
+  if (type === "collection") {
+    const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
+    items = (parts ?? []).filter((id) => !lib[`movie:${id}`]).map((id) => ({ media_type: "movie", media_id: id }));
+    if (!items.length) return;
+  }
+  const res = await tmdb(`/4/list/${encodeURIComponent(listId)}/items`, { method: "POST", body: JSON.stringify({ items }) }, token);
   const out = await res.json().catch(() => ({})) as { success?: boolean; results?: Array<{ success?: boolean; error?: string[] }> };
-  const already = (out.results?.[0]?.error ?? []).some((e) => /already/i.test(e));
-  if (!res.ok || (out.results?.[0]?.success === false && !already)) throw new Error(`TMDb list ${res.status}: ${JSON.stringify(out).slice(0, 300)}`);
+  const failed = (out.results ?? []).filter((r) => r.success === false && !(r.error ?? []).some((e) => /already/i.test(e)));
+  if (!res.ok || failed.length) throw new Error(`TMDb list ${res.status}: ${JSON.stringify(out).slice(0, 300)}`);
 }
 
 // The owner's emailed link opens deisemedia.com/members/decide/, which calls these two (the key is the gate)
@@ -434,7 +466,7 @@ async function decideAct(body: Record<string, unknown>) {
   if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
   if (r.status !== "asked") return reply(409, { error: `Already marked ${r.status}.` });
   if (body.choice === "approve") {
-    try { await addToList(r.tmdb_id, r.media_type); }
+    try { await addToList(r.tmdb_id, r.media_type, r.parts); }
     catch (e) {
       await logError("approve", r.user_name, String(e));
       return reply(502, { error: "It wasn't added to the jellyfish list, so nothing was changed. Link the list from the Projectionist card on the members' page, then open this link again." });
