@@ -14,8 +14,9 @@
 //   { action: "notice", token, body, until? } / { action: "notice", token, remove: id }  -> admin only: noticeboard
 //   { action: "tmdb-connect", token }                  -> admin only: start linking the jellyfish TMDb list
 //   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
-// GET ?decide=<id>&key=<key> shows the owner a page with Approve / Decline buttons (POSTed back here),
-// so email link scanners can't approve anything by just opening the link.
+//   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
+// The emailed link opens deisemedia.com/members/decide/ (Approve / Decline buttons), so email link scanners
+// can't approve anything just by opening it. Old GET ?decide= links redirect there.
 //
 // Secrets (Supabase → Edge Functions → Secrets). Already set for jellyfin-account and reused:
 //   JELLYFIN_URL, JELLYFIN_API_KEY, BREVO_API_KEY, MAIL_FROM, MAIL_FROM_NAME
@@ -51,7 +52,8 @@ function serverKey() {
   return env("SUPABASE_SERVICE_ROLE_KEY");
 }
 const db = createClient(env("SUPABASE_URL"), serverKey(), { auth: { persistSession: false } });
-const SELF_URL = `${env("SUPABASE_URL")}/functions/v1/deise-members`;
+// Supabase serves HTML from functions as plain text, so the owner's approve / decline page lives on the site
+const DECIDE_PAGE = `${ORIGINS[0] ?? "https://deisemedia.com"}/members/decide/`;
 
 // ─── helpers ────────────────────────────────────────────────────────
 function corsFor(req: Request) {
@@ -392,20 +394,13 @@ async function request(m: Member, body: Record<string, unknown>) {
     throw new Error(error.message);
   }
 
-  const link = `${SELF_URL}?decide=${row.id}&key=${key}`;
+  const link = `${DECIDE_PAGE}?id=${row.id}&key=${key}`;
   await sendEmail(ADMIN_EMAIL, `Request: ${title}${year ? ` (${year})` : ""} from ${m.user_name}`, emailShell(`
 <p><b>${escapeHtml(m.user_name)}</b> asked for <b>${escapeHtml(title)}</b>${year ? ` (${escapeHtml(year)})` : ""}, a ${type === "tv" ? "TV show" : "film"}.</p>
 <p><a href="https://www.themoviedb.org/${type}/${tmdbId}" style="color:#f0d48a">See it on TMDb</a></p>
 <p><a href="${link}" style="display:inline-block;background:#d6aa52;color:#2a0a0e;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Approve or decline</a></p>
 <p style="font-size:13px;color:#d9c3a0">Approving adds it to the jellyfish list, and Radarr or Sonarr fetch it as usual.</p>`));
   return reply(200, { ok: true });
-}
-
-function page(title: string, inner: string, status = 200) {
-  return new Response(`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex">
-<title>${escapeHtml(title)}</title></head><body style="margin:0;background:#1c0609;color:#f6ead2;font:17px/1.5 Arial,sans-serif;display:grid;place-items:center;min-height:100vh">
-<main style="max-width:520px;padding:24px;text-align:center"><h1 style="color:#d6aa52;font-size:26px">${escapeHtml(title)}</h1>${inner}</main></body></html>`,
-    { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https://image.tmdb.org; form-action 'self'" } });
 }
 
 async function addToList(tmdbId: number, type: string) {
@@ -419,41 +414,39 @@ async function addToList(tmdbId: number, type: string) {
   if (!res.ok || (out.results?.[0]?.success === false && !already)) throw new Error(`TMDb list ${res.status}: ${JSON.stringify(out).slice(0, 300)}`);
 }
 
-async function decide(req: Request, url: URL) {
-  const id = Number(url.searchParams.get("decide")), key = url.searchParams.get("key") ?? "";
-  let choice: string | null = null;
-  if (req.method === "POST") {
-    const form = await req.formData();
-    choice = String(form.get("choice") ?? "");
-  }
-  if (!Number.isInteger(id) || !/^[a-f0-9]{64}$/.test(key)) return page("Link not valid", "<p>This link isn't complete.</p>", 400);
+// The owner's emailed link opens deisemedia.com/members/decide/, which calls these two (the key is the gate)
+async function decideRow(body: Record<string, unknown>) {
+  const id = Number(body.id), key = String(body.key ?? "");
+  if (!Number.isInteger(id) || !/^[a-f0-9]{64}$/.test(key)) return null;
   const { data: r } = await db.from("deise_requests").select("*").eq("id", id).maybeSingle();
-  if (!r || r.decide_hash !== await sha256(key)) return page("Link not valid", "<p>This link doesn't match a request.</p>", 404);
-  const label = `${escapeHtml(r.title)}${r.year ? ` (${escapeHtml(r.year)})` : ""}`;
-  const poster = r.poster_path ? `<img src="https://image.tmdb.org/t/p/w185${encodeURI(r.poster_path)}" alt="" style="border-radius:8px">` : "";
+  if (!r || r.decide_hash !== await sha256(key)) return null;
+  return r;
+}
 
-  if (r.status !== "asked") return page("Already decided", `${poster}<p>${label} is already marked <b>${escapeHtml(r.status)}</b>.</p>`);
-  if (!choice) {
-    const action = `${SELF_URL}?decide=${id}&key=${key}`;
-    const btn = (v: string, text: string, bg: string) =>
-      `<button name="choice" value="${v}" style="font:bold 17px Arial;padding:14px 22px;margin:6px;border-radius:10px;border:0;background:${bg};color:#2a0a0e;cursor:pointer">${text}</button>`;
-    return page("Request from " + r.user_name, `${poster}<p><b>${escapeHtml(r.user_name)}</b> asked for <b>${label}</b>.</p>
-<form method="post" action="${action}">${btn("approve", "Approve and add to jellyfish", "#d6aa52")}${btn("decline", "Decline", "#d9c3a0")}</form>`);
-  }
-  if (choice === "approve") {
+async function decideInfo(body: Record<string, unknown>) {
+  const r = await decideRow(body);
+  if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
+  return reply(200, { title: r.title, year: r.year, poster: r.poster_path, by: r.user_name, type: r.media_type, tmdb_id: r.tmdb_id, status: r.status });
+}
+
+async function decideAct(body: Record<string, unknown>) {
+  const r = await decideRow(body);
+  if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
+  if (r.status !== "asked") return reply(409, { error: `Already marked ${r.status}.` });
+  if (body.choice === "approve") {
     try { await addToList(r.tmdb_id, r.media_type); }
     catch (e) {
       await logError("approve", r.user_name, String(e));
-      return page("Couldn't add it", `<p>${label} wasn't added to the jellyfish list: ${escapeHtml(String(e).slice(0, 200))}.</p><p>Nothing was changed. Link the list from the members' page (Admin), then open this email link again.</p>`, 502);
+      return reply(502, { error: "It wasn't added to the jellyfish list, so nothing was changed. Link the list from the Projectionist card on the members' page, then open this link again." });
     }
-    await db.from("deise_requests").update({ status: "approved", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", id);
-    return page("Approved", `${poster}<p>${label} is on the jellyfish list. Radarr or Sonarr will fetch it, and it shows as ready on the members' page once it's in the library.</p>`);
+    await db.from("deise_requests").update({ status: "approved", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", r.id);
+    return reply(200, { ok: true, status: "approved" });
   }
-  if (choice === "decline") {
-    await db.from("deise_requests").update({ status: "declined", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", id);
-    return page("Declined", `<p>${label} was declined.</p>`);
+  if (body.choice === "decline") {
+    await db.from("deise_requests").update({ status: "declined", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", r.id);
+    return reply(200, { ok: true, status: "declined" });
   }
-  return page("Link not valid", "<p>Unknown choice.</p>", 400);
+  return reply(400, { error: "Unknown choice." });
 }
 
 // ─── house picks and invites ────────────────────────────────────────
@@ -543,9 +536,10 @@ Deno.serve(async (req) => {
   const url = new URL(req.url);
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (!JELLYFIN_URL || !JELLYFIN_API_KEY) return reply(500, { error: "Server is not configured yet." });
+  // Links in emails sent before the decide page moved to the site
   if (url.searchParams.has("decide")) {
-    try { return await decide(req, url); }
-    catch (e) { await logError("decide", null, String(e)); return page("Something went wrong", "<p>Please try the link again.</p>", 500); }
+    const to = `${DECIDE_PAGE}?id=${encodeURIComponent(url.searchParams.get("decide") ?? "")}&key=${encodeURIComponent(url.searchParams.get("key") ?? "")}`;
+    return new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
   }
   if (req.method !== "POST") return reply(405, { error: "Method not allowed" });
 
@@ -556,6 +550,8 @@ Deno.serve(async (req) => {
   try {
     if (body.action === "login") return await login(body, await sha256(`${clientIp(req)}:deise-members`));
     if (body.action === "logout") return await logout(body);
+    if (body.action === "decide-info") return await decideInfo(body);
+    if (body.action === "decide") return await decideAct(body);
     const m = await member(body.token);
     if (!m) return signedOut();
     switch (body.action) {
