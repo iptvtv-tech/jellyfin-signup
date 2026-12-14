@@ -1,0 +1,604 @@
+// Supabase Edge Function: Déise members' area (deisemedia.com/members).
+//
+// Members sign in with their Picture House (Jellyfin) username and password. The password is checked
+// by Jellyfin and never stored; the browser gets a random session token (only its hash is kept here).
+//
+// POST JSON with an "action":
+//   { action: "login", username, password }          -> { token, name, admin }
+//   { action: "logout", token }
+//   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks
+//   { action: "search", token, q }                    -> TMDb matches for the requests board
+//   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link (media_type movie, tv or collection)
+//   { action: "pick", token, item_id }                 -> toggles the member's house pick on a film or show
+//   { action: "invite", token, friend_name, note }     -> emails the owner an invite request
+//   { action: "notice", token, body, until? } / { action: "notice", token, remove: id }  -> admin only: noticeboard
+//   { action: "tmdb-connect", token }                  -> admin only: start linking the jellyfish TMDb list
+//   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
+//   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
+// The emailed link opens deisemedia.com/members/decide/ (Approve / Decline buttons), so email link scanners
+// can't approve anything just by opening it. Old GET ?decide= links redirect there.
+//
+// Secrets (Supabase → Edge Functions → Secrets). Already set for jellyfin-account and reused:
+//   JELLYFIN_URL, JELLYFIN_API_KEY, BREVO_API_KEY, MAIL_FROM, MAIL_FROM_NAME
+// New:
+//   TMDB_READ_TOKEN   TMDb → Settings → API → "API Read Access Token" (read only)
+//   ADMIN_EMAIL       where requests and invite requests go, e.g. admin@deisemedia.com
+//   MEMBERS_ORIGINS   comma-separated, e.g. https://deisemedia.com,https://www.deisemedia.com
+// The TMDb list write token is not a secret you type: an admin links the list once from the members'
+// page and the token is kept in the deise_settings table (no browser can read it).
+
+import { createClient } from "npm:@supabase/supabase-js@2";
+
+const env = (k: string, d = "") => Deno.env.get(k) ?? d;
+const JELLYFIN_URL = env("JELLYFIN_URL").replace(/\/+$/, "");
+const JELLYFIN_API_KEY = env("JELLYFIN_API_KEY");
+const BREVO_API_KEY = env("BREVO_API_KEY");
+const MAIL_FROM = env("MAIL_FROM");
+const MAIL_FROM_NAME = env("MAIL_FROM_NAME", "Déise Picture House");
+const TMDB_READ_TOKEN = env("TMDB_READ_TOKEN");
+const ADMIN_EMAIL = env("ADMIN_EMAIL");
+const ORIGINS = env("MEMBERS_ORIGINS", "https://deisemedia.com,https://www.deisemedia.com")
+  .split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+
+const SESSION_DAYS = 30;
+const FEATURED_COLLECTION = "Film of the week";
+
+function serverKey() {
+  try {
+    const keys = JSON.parse(env("SUPABASE_SECRET_KEYS", "{}")) as Record<string, string>;
+    const k = keys["default"] ?? Object.values(keys)[0];
+    if (k) return k;
+  } catch { /* fall through */ }
+  return env("SUPABASE_SERVICE_ROLE_KEY");
+}
+const db = createClient(env("SUPABASE_URL"), serverKey(), { auth: { persistSession: false } });
+// Supabase serves HTML from functions as plain text, so the owner's approve / decline page lives on the site
+const DECIDE_PAGE = `${ORIGINS[0] ?? "https://deisemedia.com"}/members/decide/`;
+
+// ─── helpers ────────────────────────────────────────────────────────
+function corsFor(req: Request) {
+  const origin = (req.headers.get("origin") ?? "").replace(/\/+$/, "");
+  // Cloudflare preview copies of the site (<branch>.deisemedia-site.pages.dev) may call it too
+  const ok = ORIGINS.includes(origin) || /^https:\/\/([a-z0-9-]+\.)?deisemedia-site\.pages\.dev$/.test(origin);
+  return {
+    "Access-Control-Allow-Origin": ok ? origin : ORIGINS[0] ?? "https://deisemedia.com",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "content-type, authorization, apikey, x-client-info",
+    "Vary": "Origin",
+  };
+}
+let cors: Record<string, string> = {};
+const reply = (status: number, body: Record<string, unknown>) =>
+  new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
+
+const jf = (path: string, init: RequestInit = {}) =>
+  fetch(`${JELLYFIN_URL}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `MediaBrowser Token="${JELLYFIN_API_KEY}"`,
+      ...(init.headers ?? {}),
+    },
+  });
+
+const tmdb = (path: string, init: RequestInit = {}, token = TMDB_READ_TOKEN) =>
+  fetch(`https://api.themoviedb.org${path}`, {
+    ...init,
+    headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json;charset=utf-8", ...(init.headers ?? {}) },
+  });
+
+const logError = (action: string, username: string | null, detail: string) =>
+  db.from("jellyfin_errors").insert({ action: `members:${action}`, username, detail: detail.slice(0, 2000) });
+
+async function sha256(text: string) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const randomToken = () => [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+const escapeHtml = (s: string) =>
+  s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+const clean = (s: unknown, max: number) => String(s ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+
+function clientIp(req: Request) {
+  const h = req.headers;
+  return h.get("cf-connecting-ip") || h.get("x-real-ip") || (h.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
+}
+
+// Wrong passwords: at most 5 per address and 40 overall in 15 minutes (Jellyfin also locks an account after 3)
+async function loginLimited(ipHash: string) {
+  const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const [mine, all] = await Promise.all([
+    db.from("jellyfin_attempts").select("id", { count: "exact", head: true }).eq("action", "bad-login").eq("ip_hash", ipHash).gte("created_at", since),
+    db.from("jellyfin_attempts").select("id", { count: "exact", head: true }).eq("action", "bad-login").gte("created_at", since),
+  ]);
+  return (mine.count ?? 0) >= 5 || (all.count ?? 0) >= 40;
+}
+
+async function sendEmail(to: string, subject: string, html: string) {
+  const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+    method: "POST",
+    headers: { "api-key": BREVO_API_KEY, "Content-Type": "application/json", "Accept": "application/json" },
+    body: JSON.stringify({ sender: { email: MAIL_FROM, name: MAIL_FROM_NAME }, to: [{ email: to }], subject, htmlContent: html }),
+  });
+  if (!res.ok) throw new Error(`Brevo ${res.status}: ${await res.text()}`);
+}
+
+const emailShell = (inner: string) => `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;background:#1c0609;color:#f6ead2;padding:24px;border-radius:12px">
+<h2 style="color:#d6aa52;margin:0 0 12px">Déise Picture House</h2>${inner}</div>`;
+
+async function getSetting<T>(key: string): Promise<T | null> {
+  const { data } = await db.from("deise_settings").select("value").eq("key", key).maybeSingle();
+  return (data?.value as T) ?? null;
+}
+const setSetting = (key: string, value: unknown) =>
+  db.from("deise_settings").upsert({ key, value, updated_at: new Date().toISOString() });
+
+// ─── sessions ───────────────────────────────────────────────────────
+type Member = { user_id: string; user_name: string; is_admin: boolean; is_kid: boolean };
+
+async function member(token: unknown): Promise<Member | null> {
+  if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) return null;
+  const { data } = await db.from("deise_sessions").select("user_id, user_name, is_admin, is_kid, expires_at")
+    .eq("token_hash", await sha256(token)).maybeSingle();
+  if (!data || new Date(data.expires_at) < new Date()) return null;
+  return data as Member;
+}
+const signedOut = () => reply(401, { error: "Please sign in again." });
+
+async function login(body: Record<string, unknown>, ipHash: string) {
+  const username = clean(body.username, 64), password = String(body.password ?? "");
+  if (!username || !password || password.length > 256) return reply(400, { error: "Enter your username and password." });
+  if (await loginLimited(ipHash)) return reply(429, { error: "Too many tries. Please wait 15 minutes." });
+
+  const deviceId = `deise-members-${randomToken().slice(0, 16)}`;
+  const res = await fetch(`${JELLYFIN_URL}/Users/AuthenticateByName`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `MediaBrowser Client="Deise Members", Device="Members page", DeviceId="${deviceId}", Version="1.0"`,
+    },
+    body: JSON.stringify({ Username: username, Pw: password }),
+  });
+  if (!res.ok) {
+    await db.from("jellyfin_attempts").insert({ action: "bad-login", ip_hash: ipHash });
+    return reply(401, { error: "That username or password isn't right. Careful: 3 wrong tries locks your Picture House account." });
+  }
+  const auth = await res.json() as { AccessToken: string; User: { Id: string; Name: string; Policy?: { IsAdministrator?: boolean; IsDisabled?: boolean; MaxParentalRating?: number | null } } };
+  // We only needed Jellyfin to check the password: end that Jellyfin session straight away.
+  fetch(`${JELLYFIN_URL}/Sessions/Logout`, { method: "POST", headers: { "Authorization": `MediaBrowser Token="${auth.AccessToken}"` } }).catch(() => {});
+  if (auth.User.Policy?.IsDisabled) return reply(403, { error: "This account is switched off." });
+
+  const token = randomToken();
+  await db.from("deise_sessions").delete().lt("expires_at", new Date().toISOString());
+  await db.from("deise_sessions").insert({
+    token_hash: await sha256(token),
+    user_id: auth.User.Id,
+    user_name: auth.User.Name,
+    is_admin: !!auth.User.Policy?.IsAdministrator,
+    // An age-limited (kids) account only sees titles its rating allows, and only its own requests
+    is_kid: auth.User.Policy?.MaxParentalRating != null,
+    expires_at: new Date(Date.now() + SESSION_DAYS * 86400000).toISOString(),
+  });
+  return reply(200, { token, name: auth.User.Name, admin: !!auth.User.Policy?.IsAdministrator });
+}
+
+async function logout(body: Record<string, unknown>) {
+  if (typeof body.token === "string") await db.from("deise_sessions").delete().eq("token_hash", await sha256(body.token));
+  return reply(200, { ok: true });
+}
+
+// ─── library ────────────────────────────────────────────────────────
+type JfItem = {
+  Id: string; Name: string; Type: string; ProductionYear?: number; Genres?: string[]; RunTimeTicks?: number;
+  Overview?: string; OfficialRating?: string; ProviderIds?: Record<string, string>; BackdropImageTags?: string[];
+  ImageTags?: Record<string, string>; SeriesId?: string; SeriesName?: string;
+};
+const card = (i: JfItem) => ({
+  id: i.Type === "Episode" && i.SeriesId ? i.SeriesId : i.Id,
+  name: i.Type === "Episode" && i.SeriesName ? i.SeriesName : i.Name,
+  year: i.ProductionYear ?? null,
+  type: i.Type,
+});
+
+// tmdb id -> Jellyfin item, for films and series in the library (cached for 6 hours)
+async function libraryIndex(): Promise<Record<string, { id: string; name: string }>> {
+  const cached = await getSetting<{ at: number; map: Record<string, { id: string; name: string }> }>("library_index");
+  if (cached && Date.now() - cached.at < 6 * 3600000) return cached.map;
+  const res = await jf("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableImages=false&EnableUserData=false");
+  if (!res.ok) throw new Error(`library ${res.status}`);
+  const { Items } = await res.json() as { Items: JfItem[] };
+  const map: Record<string, { id: string; name: string }> = {};
+  for (const i of Items) {
+    const t = i.ProviderIds?.Tmdb;
+    if (t) map[`${i.Type === "Series" ? "tv" : "movie"}:${t}`] = { id: i.Id, name: i.Name };
+  }
+  await setSetting("library_index", { at: Date.now(), map });
+  return map;
+}
+
+function isoWeek(d = new Date()) {
+  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const day = t.getUTCDay() || 7;
+  t.setUTCDate(t.getUTCDate() + 4 - day);
+  const y = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
+  return `${t.getUTCFullYear()}-W${Math.ceil(((t.getTime() - y.getTime()) / 86400000 + 1) / 7)}`;
+}
+
+async function itemDetails(id: string): Promise<JfItem | null> {
+  const res = await jf(`/Items?Ids=${encodeURIComponent(id)}&Fields=Overview,Genres,ProviderIds,OfficialRating&EnableImages=true`);
+  if (!res.ok) return null;
+  const { Items } = await res.json() as { Items: JfItem[] };
+  return Items[0] ?? null;
+}
+
+// 1) anything in the "Film of the week" collection, 2) this week's most popular film on TMDb that's in
+// the library, 3) the newest film added. Worked out once a week, except the collection, checked each time.
+async function featured() {
+  let pick: string | null = null, why = "";
+  const box = await jf(`/Items?Recursive=true&IncludeItemTypes=BoxSet&SearchTerm=${encodeURIComponent(FEATURED_COLLECTION)}`);
+  if (box.ok) {
+    const { Items } = await box.json() as { Items: JfItem[] };
+    const set = Items.find((i) => i.Name.toLowerCase() === FEATURED_COLLECTION.toLowerCase());
+    if (set) {
+      const inside = await jf(`/Items?ParentId=${set.Id}&IncludeItemTypes=Movie&Limit=1`);
+      if (inside.ok) { const f = (await inside.json() as { Items: JfItem[] }).Items[0]; if (f) { pick = f.Id; why = "Chosen by the projectionist"; } }
+    }
+  }
+  if (!pick) {
+    const week = isoWeek();
+    const cached = await getSetting<{ week: string; id: string; why: string }>("featured");
+    if (cached?.week === week) { pick = cached.id; why = cached.why; }
+    else {
+      const lib = await libraryIndex();
+      if (TMDB_READ_TOKEN) {
+        for (const page of [1, 2, 3]) {
+          const tr = await tmdb(`/3/trending/movie/week?language=en-GB&page=${page}`);
+          if (!tr.ok) break;
+          const { results } = await tr.json() as { results: Array<{ id: number }> };
+          const hit = results.find((r) => lib[`movie:${r.id}`]);
+          if (hit) { pick = lib[`movie:${hit.id}`].id; why = "Trending this week"; break; }
+        }
+      }
+      if (!pick) {
+        const latest = await jf("/Items?Recursive=true&IncludeItemTypes=Movie&SortBy=DateCreated&SortOrder=Descending&Limit=1");
+        if (latest.ok) { const f = (await latest.json() as { Items: JfItem[] }).Items[0]; if (f) { pick = f.Id; why = "Newest arrival"; } }
+      }
+      if (pick) await setSetting("featured", { week, id: pick, why });
+    }
+  }
+  if (!pick) return null;
+  const i = await itemDetails(pick);
+  if (!i) return null;
+  return {
+    id: i.Id, name: i.Name, year: i.ProductionYear ?? null, genres: (i.Genres ?? []).slice(0, 3),
+    minutes: i.RunTimeTicks ? Math.round(i.RunTimeTicks / 600000000) : null,
+    rating: i.OfficialRating ?? null, overview: clean(i.Overview, 600), why,
+    backdrop: (i.BackdropImageTags ?? []).length > 0,
+  };
+}
+
+async function home(m: Member) {
+  const [feat, latestRes, notices, reqs, picks] = await Promise.all([
+    featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
+    jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
+    db.from("deise_notices").select("id, body, created_at, show_until").order("created_at", { ascending: false }).limit(10),
+    db.from("deise_requests").select("id, user_id, user_name, tmdb_id, media_type, title, year, poster_path, status, created_at, parts")
+      .order("created_at", { ascending: false }).limit(40),
+    db.from("deise_picks").select("item_id, item_name, user_id").limit(2000),
+  ]);
+
+  const recent: ReturnType<typeof card>[] = [];
+  if (latestRes.ok) {
+    const seen = new Set<string>();
+    for (const i of await latestRes.json() as JfItem[]) {
+      const c = card(i);
+      if (!seen.has(c.id)) { seen.add(c.id); recent.push(c); }
+    }
+  }
+
+  // Approved requests that have since arrived in the library become "ready"
+  const requests = reqs.data ?? [];
+  if (requests.some((r) => r.status === "approved")) {
+    try {
+      const lib = await libraryIndex();
+      for (const r of requests) {
+        const arrived = r.media_type === "collection"
+          ? (r.parts ?? []).length > 0 && (r.parts as number[]).every((id) => lib[`movie:${id}`])
+          : !!lib[`${r.media_type}:${r.tmdb_id}`];
+        if (r.status === "approved" && arrived) {
+          r.status = "ready";
+          await db.from("deise_requests").update({ status: "ready" }).eq("id", r.id);
+        }
+      }
+    } catch { /* show them as approved for now */ }
+  }
+
+  const tally: Record<string, { id: string; name: string; votes: number; mine: boolean }> = {};
+  for (const p of picks.data ?? []) {
+    const t = tally[p.item_id] ??= { id: p.item_id, name: p.item_name, votes: 0, mine: false };
+    t.votes++;
+    if (p.user_id === m.user_id) t.mine = true;
+  }
+  const today = new Date().toISOString().slice(0, 10);
+
+  // Only show the film of the week and house picks this member is allowed to see (kids' accounts)
+  let shownFeat = feat;
+  let shownPicks = Object.values(tally).sort((a, b) => b.votes - a.votes);
+  const ids = [...new Set([...(feat ? [feat.id] : []), ...shownPicks.slice(0, 40).map((p) => p.id)])];
+  if (ids.length) {
+    const vis = await jf(`/Users/${m.user_id}/Items?Ids=${ids.join(",")}&EnableImages=false&EnableUserData=false`);
+    const allowed = vis.ok ? new Set(((await vis.json()) as { Items: JfItem[] }).Items.map((i) => i.Id)) : new Set<string>();
+    if (feat && !allowed.has(feat.id)) shownFeat = null;
+    shownPicks = shownPicks.filter((p) => allowed.has(p.id));
+  }
+
+  return reply(200, {
+    name: m.user_name,
+    admin: m.is_admin,
+    server: JELLYFIN_URL,
+    featured: shownFeat,
+    recent,
+    notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ id: n.id, body: n.body, date: n.created_at, until: n.show_until })),
+    requests: requests.filter((r) => !m.is_kid || r.user_id === m.user_id).map((r) => ({
+      title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id, type: r.media_type,
+      by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
+    })),
+    picks: shownPicks.slice(0, 12),
+    tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
+  });
+}
+
+// ─── requests board ─────────────────────────────────────────────────
+async function search(_m: Member, body: Record<string, unknown>) {
+  const q = clean(body.q, 80);
+  if (q.length < 2) return reply(200, { results: [] });
+  if (!TMDB_READ_TOKEN) return reply(500, { error: "Requests aren't set up yet." });
+  const res = await tmdb(`/3/search/multi?query=${encodeURIComponent(q)}&include_adult=false&language=en-GB&page=1`);
+  if (!res.ok) return reply(502, { error: "Search isn't working right now." });
+  const { results } = await res.json() as { results: Array<Record<string, unknown>> };
+  const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
+  const picked = results.filter((r) => r.media_type === "movie" || r.media_type === "tv").slice(0, 8);
+  // Films that belong to a series (e.g. Lethal Weapon) offer "ask for the whole collection"
+  const collections = await Promise.all(picked.map(async (r) => {
+    if (r.media_type !== "movie") return null;
+    const d = await tmdb(`/3/movie/${r.id}?language=en-GB`).then((x) => x.ok ? x.json() : null).catch(() => null) as
+      { belongs_to_collection?: { id: number; name: string } | null } | null;
+    return d?.belongs_to_collection ? { id: d.belongs_to_collection.id, name: clean(d.belongs_to_collection.name, 120) } : null;
+  }));
+  return reply(200, {
+    results: picked.map((r, i) => {
+      const type = r.media_type as "movie" | "tv";
+      return {
+        tmdb_id: r.id, media_type: type, title: String(r.title ?? r.name ?? ""),
+        year: String(r.release_date ?? r.first_air_date ?? "").slice(0, 4) || null,
+        poster: r.poster_path ?? null, have: !!lib[`${type}:${r.id}`], collection: collections[i],
+      };
+    }),
+  });
+}
+
+async function request(m: Member, body: Record<string, unknown>) {
+  const tmdbId = Number(body.tmdb_id);
+  const type = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : body.media_type === "collection" ? "collection" : null;
+  if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !type) return reply(400, { error: "Pick a film or show from the search." });
+  if (!TMDB_READ_TOKEN || !ADMIN_EMAIL) return reply(500, { error: "Requests aren't set up yet." });
+
+  const since = new Date(Date.now() - 86400000).toISOString();
+  const { count } = await db.from("deise_requests").select("id", { count: "exact", head: true }).eq("user_id", m.user_id).gte("created_at", since);
+  if ((count ?? 0) >= 5) return reply(429, { error: "That's 5 requests today. Try again tomorrow." });
+
+  const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
+  if (type !== "collection" && lib[`${type}:${tmdbId}`]) return reply(409, { error: "Good news: that's already in the Picture House." });
+
+  const det = await tmdb(`/3/${type}/${tmdbId}?language=en-GB`);
+  if (!det.ok) return reply(404, { error: "Couldn't find that title." });
+  const d = await det.json() as Record<string, unknown>;
+  let title = clean(d.title ?? d.name, 200), year = String(d.release_date ?? d.first_air_date ?? "").slice(0, 4) || null;
+  let parts: number[] | null = null, missing = 0;
+  if (type === "collection") {
+    // Only films already released; unreleased ones get fetched when Radarr sees them on the list later
+    const today = new Date().toISOString().slice(0, 10);
+    const films = ((d.parts ?? []) as Array<{ id: number; release_date?: string }>)
+      .filter((f) => f.release_date && f.release_date <= today)
+      .sort((a, b) => String(a.release_date).localeCompare(String(b.release_date)));
+    if (!films.length) return reply(404, { error: "That collection has no released films yet." });
+    parts = films.map((f) => f.id);
+    missing = parts.filter((id) => !lib[`movie:${id}`]).length;
+    if (!missing) return reply(409, { error: "Good news: every film in that collection is already in the Picture House." });
+    const y1 = String(films[0].release_date).slice(0, 4), y2 = String(films[films.length - 1].release_date).slice(0, 4);
+    year = y1 === y2 ? y1 : `${y1}–${y2}`;
+    title = clean(`${title} (${films.length} films)`, 200);
+  }
+
+  const key = randomToken();
+  const { data: row, error } = await db.from("deise_requests").insert({
+    user_id: m.user_id, user_name: m.user_name, tmdb_id: tmdbId, media_type: type, title, year,
+    poster_path: typeof d.poster_path === "string" ? d.poster_path : null, decide_hash: await sha256(key), parts,
+  }).select("id").single();
+  if (error) {
+    if (error.code === "23505") return reply(409, { error: "Someone has already asked for that one." });
+    throw new Error(error.message);
+  }
+
+  const link = `${DECIDE_PAGE}?id=${row.id}&key=${key}`;
+  await sendEmail(ADMIN_EMAIL, `Request: ${title}${year ? ` (${year})` : ""} from ${m.user_name}`, emailShell(`
+<p><b>${escapeHtml(m.user_name)}</b> asked for <b>${escapeHtml(title)}</b>${year ? ` (${escapeHtml(year)})` : ""}, ${type === "collection" ? `a film collection: ${missing} of its films aren't in the Picture House yet` : type === "tv" ? "a TV show" : "a film"}.</p>
+<p><a href="https://www.themoviedb.org/${type}/${tmdbId}" style="color:#f0d48a">See it on TMDb</a></p>
+<p><a href="${link}" style="display:inline-block;background:#d6aa52;color:#2a0a0e;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Approve or decline</a></p>
+<p style="font-size:13px;color:#d9c3a0">Approving adds it to the jellyfish list, and Radarr or Sonarr fetch it as usual.</p>`));
+  return reply(200, { ok: true });
+}
+
+// A film or show goes on the list as itself; a collection adds each of its films not yet in the library
+async function addToList(tmdbId: number, type: string, parts: number[] | null = null) {
+  const token = await getSetting<string>("tmdb_list_token"), listId = await getSetting<string>("tmdb_list_id");
+  if (!token || !listId) throw new Error("The jellyfish list isn't linked yet");
+  let items = [{ media_type: type, media_id: tmdbId }];
+  if (type === "collection") {
+    const lib = await libraryIndex().catch(() => ({} as Record<string, { id: string; name: string }>));
+    items = (parts ?? []).filter((id) => !lib[`movie:${id}`]).map((id) => ({ media_type: "movie", media_id: id }));
+    if (!items.length) return;
+  }
+  const res = await tmdb(`/4/list/${encodeURIComponent(listId)}/items`, { method: "POST", body: JSON.stringify({ items }) }, token);
+  const out = await res.json().catch(() => ({})) as { success?: boolean; results?: Array<{ success?: boolean; error?: string[] }> };
+  const failed = (out.results ?? []).filter((r) => r.success === false && !(r.error ?? []).some((e) => /already/i.test(e)));
+  if (!res.ok || failed.length) throw new Error(`TMDb list ${res.status}: ${JSON.stringify(out).slice(0, 300)}`);
+}
+
+// The owner's emailed link opens deisemedia.com/members/decide/, which calls these two (the key is the gate)
+async function decideRow(body: Record<string, unknown>) {
+  const id = Number(body.id), key = String(body.key ?? "");
+  if (!Number.isInteger(id) || !/^[a-f0-9]{64}$/.test(key)) return null;
+  const { data: r } = await db.from("deise_requests").select("*").eq("id", id).maybeSingle();
+  if (!r || r.decide_hash !== await sha256(key)) return null;
+  return r;
+}
+
+async function decideInfo(body: Record<string, unknown>) {
+  const r = await decideRow(body);
+  if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
+  return reply(200, { title: r.title, year: r.year, poster: r.poster_path, by: r.user_name, type: r.media_type, tmdb_id: r.tmdb_id, status: r.status });
+}
+
+async function decideAct(body: Record<string, unknown>) {
+  const r = await decideRow(body);
+  if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
+  if (r.status !== "asked") return reply(409, { error: `Already marked ${r.status}.` });
+  if (body.choice === "approve") {
+    try { await addToList(r.tmdb_id, r.media_type, r.parts); }
+    catch (e) {
+      await logError("approve", r.user_name, String(e));
+      return reply(502, { error: "It wasn't added to the jellyfish list, so nothing was changed. Link the list from the Projectionist card on the members' page, then open this link again." });
+    }
+    await db.from("deise_requests").update({ status: "approved", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", r.id);
+    return reply(200, { ok: true, status: "approved" });
+  }
+  if (body.choice === "decline") {
+    await db.from("deise_requests").update({ status: "declined", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", r.id);
+    return reply(200, { ok: true, status: "declined" });
+  }
+  return reply(400, { error: "Unknown choice." });
+}
+
+// ─── house picks and invites ────────────────────────────────────────
+async function pick(m: Member, body: Record<string, unknown>) {
+  const itemId = clean(body.item_id, 64);
+  if (!/^[a-f0-9-]{32,36}$/i.test(itemId)) return reply(400, { error: "Invalid title." });
+  const { data: existing } = await db.from("deise_picks").select("item_id").eq("item_id", itemId).eq("user_id", m.user_id).maybeSingle();
+  if (existing) {
+    await db.from("deise_picks").delete().eq("item_id", itemId).eq("user_id", m.user_id);
+    return reply(200, { ok: true, picked: false });
+  }
+  // Only titles this member can actually see on the server
+  const res = await jf(`/Users/${m.user_id}/Items/${encodeURIComponent(itemId)}`);
+  if (!res.ok) return reply(404, { error: "Couldn't find that title." });
+  const item = await res.json() as JfItem;
+  if (item.Type !== "Movie" && item.Type !== "Series") return reply(400, { error: "Pick a film or a show." });
+  const { count } = await db.from("deise_picks").select("item_id", { count: "exact", head: true }).eq("user_id", m.user_id);
+  if ((count ?? 0) >= 50) return reply(429, { error: "You've 50 picks already. Remove one first." });
+  await db.from("deise_picks").insert({ item_id: item.Id, item_name: clean(item.Name, 200), user_id: m.user_id });
+  return reply(200, { ok: true, picked: true });
+}
+
+async function invite(m: Member, body: Record<string, unknown>) {
+  const friend = clean(body.friend_name, 80), note = clean(body.note, 400);
+  if (friend.length < 2) return reply(400, { error: "Tell us your friend's name." });
+  if (!ADMIN_EMAIL) return reply(500, { error: "Invite requests aren't set up yet." });
+  const since = new Date(Date.now() - 86400000).toISOString();
+  const { count } = await db.from("deise_invite_requests").select("id", { count: "exact", head: true }).eq("user_id", m.user_id).gte("created_at", since);
+  if ((count ?? 0) >= 3) return reply(429, { error: "That's 3 invite requests today. Try again tomorrow." });
+  await db.from("deise_invite_requests").insert({ user_id: m.user_id, user_name: m.user_name, friend_name: friend, note: note || null });
+  await sendEmail(ADMIN_EMAIL, `Invite request from ${m.user_name}`, emailShell(`
+<p><b>${escapeHtml(m.user_name)}</b> would like an invite for <b>${escapeHtml(friend)}</b>.</p>
+${note ? `<p style="border-left:3px solid #d6aa52;padding-left:10px">${escapeHtml(note)}</p>` : ""}
+<p style="font-size:13px;color:#d9c3a0">If you agree, give them this month's invite code yourself. Nothing has been sent to anyone else.</p>`));
+  return reply(200, { ok: true });
+}
+
+// ─── noticeboard (admins post and remove notices) ──────────────────
+async function notice(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (body.remove !== undefined) {
+    const id = Number(body.remove);
+    if (!Number.isInteger(id)) return reply(400, { error: "Invalid notice." });
+    await db.from("deise_notices").delete().eq("id", id);
+    return reply(200, { ok: true });
+  }
+  const text = clean(body.body, 500);
+  if (text.length < 3) return reply(400, { error: "Write the notice first." });
+  const until = clean(body.until, 10);
+  if (until && !/^\d{4}-\d{2}-\d{2}$/.test(until)) return reply(400, { error: "Pick a date, or leave it empty." });
+  await db.from("deise_notices").insert({ body: text, show_until: until || null });
+  return reply(200, { ok: true });
+}
+
+// ─── linking the jellyfish TMDb list (admins only, once) ─────────────
+async function tmdbConnect(m: Member) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (!TMDB_READ_TOKEN) return reply(500, { error: "Add the TMDB_READ_TOKEN secret first." });
+  const res = await tmdb("/4/auth/request_token", { method: "POST", body: JSON.stringify({}) });
+  const out = await res.json() as { success?: boolean; request_token?: string };
+  if (!res.ok || !out.request_token) return reply(502, { error: "TMDb didn't answer. Try again." });
+  await setSetting("tmdb_request_token", out.request_token);
+  return reply(200, { approve_url: `https://www.themoviedb.org/auth/access?request_token=${encodeURIComponent(out.request_token)}` });
+}
+
+async function tmdbFinish(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  const listId = clean(body.list_id, 20);
+  if (!/^\d+$/.test(listId)) return reply(400, { error: "Enter the list number from its TMDb address." });
+  const requestToken = await getSetting<string>("tmdb_request_token");
+  if (!requestToken) return reply(400, { error: "Start with 'Link the jellyfish list' first." });
+  const res = await tmdb("/4/auth/access_token", { method: "POST", body: JSON.stringify({ request_token: requestToken }) });
+  const out = await res.json() as { success?: boolean; access_token?: string };
+  if (!res.ok || !out.access_token) return reply(400, { error: "TMDb says it wasn't approved yet. Approve it on TMDb, then try again." });
+  const check = await tmdb(`/4/list/${listId}?page=1`, {}, out.access_token);
+  if (!check.ok) return reply(400, { error: "That list number wasn't found on your TMDb account." });
+  const list = await check.json() as { name?: string };
+  await setSetting("tmdb_list_token", out.access_token);
+  await setSetting("tmdb_list_id", listId);
+  await db.from("deise_settings").delete().eq("key", "tmdb_request_token");
+  return reply(200, { ok: true, list: clean(list.name, 80) });
+}
+
+// ─── router ─────────────────────────────────────────────────────────
+Deno.serve(async (req) => {
+  cors = corsFor(req);
+  const url = new URL(req.url);
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  if (!JELLYFIN_URL || !JELLYFIN_API_KEY) return reply(500, { error: "Server is not configured yet." });
+  // Links in emails sent before the decide page moved to the site
+  if (url.searchParams.has("decide")) {
+    const to = `${DECIDE_PAGE}?id=${encodeURIComponent(url.searchParams.get("decide") ?? "")}&key=${encodeURIComponent(url.searchParams.get("key") ?? "")}`;
+    return new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
+  }
+  if (req.method !== "POST") return reply(405, { error: "Method not allowed" });
+
+  let body: Record<string, unknown>;
+  try { body = await req.json(); } catch { return reply(400, { error: "Invalid request." }); }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return reply(400, { error: "Invalid request." });
+
+  try {
+    if (body.action === "login") return await login(body, await sha256(`${clientIp(req)}:deise-members`));
+    if (body.action === "logout") return await logout(body);
+    if (body.action === "decide-info") return await decideInfo(body);
+    if (body.action === "decide") return await decideAct(body);
+    const m = await member(body.token);
+    if (!m) return signedOut();
+    switch (body.action) {
+      case "home": return await home(m);
+      case "search": return await search(m, body);
+      case "request": return await request(m, body);
+      case "pick": return await pick(m, body);
+      case "invite": return await invite(m, body);
+      case "notice": return await notice(m, body);
+      case "tmdb-connect": return await tmdbConnect(m);
+      case "tmdb-finish": return await tmdbFinish(m, body);
+      default: return reply(400, { error: "Unknown action." });
+    }
+  } catch (e) {
+    await logError(String(body.action), null, String(e));
+    return reply(500, { error: "Something went wrong. Please try again." });
+  }
+});

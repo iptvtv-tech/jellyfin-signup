@@ -2,3 +2,8 @@
 # so JWT verification is off. Invite codes and emailed reset links are the gates.
 [functions.jellyfin-account]
 verify_jwt = false
+
+# The members area signs people in with their Jellyfin username and password,
+# then uses its own session token, so JWT verification is off here too.
+[functions.deise-members]
+verify_jwt = false
