@@ -224,7 +224,11 @@ async function signup(body: Record<string, string>, ipHash: string) {
       EnableCollectionManagement: false,
       EnableSubtitleManagement: false,
       EnableLyricManagement: false,
-      EnableUserPreferenceAccess: true,
+      // Off on purpose: in Jellyfin this flag is what lets a user upload their own profile
+      // image (POST /UserImage), the entry point for CVE-2026-119549 (SVG/SSRF, no patch yet).
+      // It also stops users changing their password or playback settings inside Jellyfin;
+      // password resets still work through this signup site.
+      EnableUserPreferenceAccess: false,
       SyncPlayAccess: "CreateAndJoinGroups",
       RemoteClientBitrateLimit: 20000000, // 20 Mbps
       MaxActiveSessions: 2,
