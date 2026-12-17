@@ -6,7 +6,7 @@
 // POST JSON with an "action":
 //   { action: "login", username, password }          -> { token, name, admin }
 //   { action: "logout", token }
-//   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks, games
+//   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks, games, music
 //   { action: "search", token, q }                    -> TMDb matches for the requests board
 //   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link (media_type movie, tv or collection)
 //   { action: "pick", token, item_id }                 -> toggles the member's house pick on a film or show
@@ -18,7 +18,11 @@
 //                                                         admins can pass remove_user instead to take a score off
 //   { action: "tmdb-connect", token }                  -> admin only: start linking the jellyfish TMDb list
 //   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
+//   { action: "music-search", token, q }              -> MusicBrainz artists for the Sounds room's "add music" form
+//   { action: "request", token, media_type: "artist", mbid }  -> asks for an artist (approve puts them on the Lidarr list)
 //   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
+// GET ?lidarr=<list key>  -> the approved artists as a Lidarr "Custom List" ([{ MusicBrainzId }]). The key is made
+// here the first time an admin opens the members' area and shown only on the Projectionist card.
 // The emailed link opens deisemedia.com/members/decide/ (Approve / Decline buttons), so email link scanners
 // can't approve anything just by opening it. Old GET ?decide= links redirect there.
 //
@@ -46,6 +50,10 @@ const ORIGINS = env("MEMBERS_ORIGINS", "https://deisemedia.com,https://www.deise
 
 const SESSION_DAYS = 30;
 const FEATURED_COLLECTION = "Film of the week";
+const RECORD_COLLECTION = "Record of the week";
+// MusicBrainz asks every client to name itself with a way to reach it
+const MB_AGENT = "DeiseMembers/1.0 ( https://deisemedia.com )";
+const MBID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function serverKey() {
   try {
@@ -66,7 +74,7 @@ function corsFor(req: Request) {
   const ok = ORIGINS.includes(origin) || /^https:\/\/([a-z0-9-]+\.)?deisemedia-site\.pages\.dev$/.test(origin);
   return {
     "Access-Control-Allow-Origin": ok ? origin : ORIGINS[0] ?? "https://deisemedia.com",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "content-type, authorization, apikey, x-client-info",
     "Vary": "Origin",
   };
@@ -197,6 +205,7 @@ type JfItem = {
   Id: string; Name: string; Type: string; ProductionYear?: number; Genres?: string[]; RunTimeTicks?: number;
   Overview?: string; OfficialRating?: string; ProviderIds?: Record<string, string>; BackdropImageTags?: string[];
   ImageTags?: Record<string, string>; SeriesId?: string; SeriesName?: string;
+  AlbumArtist?: string; ChildCount?: number;
 };
 const card = (i: JfItem) => ({
   id: i.Type === "Episode" && i.SeriesId ? i.SeriesId : i.Id,
@@ -287,8 +296,8 @@ async function home(m: Member) {
     featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
     jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
     db.from("deise_notices").select("id, body, created_at, show_until").order("created_at", { ascending: false }).limit(10),
-    db.from("deise_requests").select("id, user_id, user_name, tmdb_id, media_type, title, year, poster_path, status, created_at, parts")
-      .order("created_at", { ascending: false }).limit(40),
+    db.from("deise_requests").select("id, user_id, user_name, tmdb_id, mbid, media_type, title, year, poster_path, status, created_at, parts")
+      .order("created_at", { ascending: false }).limit(60),
     db.from("deise_picks").select("item_id, item_name, user_id").limit(2000),
   ]);
 
@@ -306,8 +315,10 @@ async function home(m: Member) {
   if (requests.some((r) => r.status === "approved")) {
     try {
       const lib = await libraryIndex();
+      const mus = requests.some((r) => r.status === "approved" && r.media_type === "artist") ? await musicIndex().catch(() => null) : null;
       for (const r of requests) {
-        const arrived = r.media_type === "collection"
+        const arrived = r.media_type === "artist" ? !!mus && (mus.mbids.includes(r.mbid) || mus.names.includes(r.title.toLowerCase()))
+          : r.media_type === "collection"
           ? (r.parts ?? []).length > 0 && (r.parts as number[]).every((id) => lib[`movie:${id}`])
           : !!lib[`${r.media_type}:${r.tmdb_id}`];
         if (r.status === "approved" && arrived) {
@@ -344,15 +355,19 @@ async function home(m: Member) {
     featured: shownFeat,
     recent,
     notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ id: n.id, body: n.body, date: n.created_at, until: n.show_until })),
-    requests: requests.filter((r) => !m.is_kid || r.user_id === m.user_id).map((r) => ({
-      title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id, type: r.media_type,
-      by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
-    })),
+    requests: requests.filter((r) => r.media_type !== "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 40).map(boardRow(m)),
     picks: shownPicks.slice(0, 12),
     games: await games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
     tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
+    music: await music(m, requests).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
   });
 }
+
+type ReqRow = { user_id: string; user_name: string; title: string; year: string | null; poster_path: string | null; status: string; media_type: string; created_at: string };
+const boardRow = (m: Member) => (r: ReqRow) => ({
+  title: r.title, year: r.year, poster: r.poster_path, status: r.status, mine: r.user_id === m.user_id, type: r.media_type,
+  by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
+});
 
 // ─── requests board ─────────────────────────────────────────────────
 async function search(_m: Member, body: Record<string, unknown>) {
@@ -384,6 +399,7 @@ async function search(_m: Member, body: Record<string, unknown>) {
 }
 
 async function request(m: Member, body: Record<string, unknown>) {
+  if (body.media_type === "artist") return await requestArtist(m, body);
   const tmdbId = Number(body.tmdb_id);
   const type = body.media_type === "tv" ? "tv" : body.media_type === "movie" ? "movie" : body.media_type === "collection" ? "collection" : null;
   if (!Number.isInteger(tmdbId) || tmdbId <= 0 || !type) return reply(400, { error: "Pick a film or show from the search." });
@@ -463,7 +479,7 @@ async function decideRow(body: Record<string, unknown>) {
 async function decideInfo(body: Record<string, unknown>) {
   const r = await decideRow(body);
   if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
-  return reply(200, { title: r.title, year: r.year, poster: r.poster_path, by: r.user_name, type: r.media_type, tmdb_id: r.tmdb_id, status: r.status });
+  return reply(200, { title: r.title, year: r.year, poster: r.poster_path, by: r.user_name, type: r.media_type, tmdb_id: r.tmdb_id, mbid: r.mbid, status: r.status });
 }
 
 async function decideAct(body: Record<string, unknown>) {
@@ -471,10 +487,13 @@ async function decideAct(body: Record<string, unknown>) {
   if (!r) return reply(404, { error: "This link doesn't match a request, or it has already been decided." });
   if (r.status !== "asked") return reply(409, { error: `Already marked ${r.status}.` });
   if (body.choice === "approve") {
-    try { await addToList(r.tmdb_id, r.media_type, r.parts); }
-    catch (e) {
-      await logError("approve", r.user_name, String(e));
-      return reply(502, { error: "It wasn't added to the jellyfish list, so nothing was changed. Link the list from the Projectionist card on the members' page, then open this link again." });
+    // Artists need no call out: Lidarr reads the approved artists from this function's list
+    if (r.media_type !== "artist") {
+      try { await addToList(r.tmdb_id, r.media_type, r.parts); }
+      catch (e) {
+        await logError("approve", r.user_name, String(e));
+        return reply(502, { error: "It wasn't added to the jellyfish list, so nothing was changed. Link the list from the Projectionist card on the members' page, then open this link again." });
+      }
     }
     await db.from("deise_requests").update({ status: "approved", decided_at: new Date().toISOString(), decide_hash: null }).eq("id", r.id);
     return reply(200, { ok: true, status: "approved" });
@@ -484,6 +503,166 @@ async function decideAct(body: Record<string, unknown>) {
     return reply(200, { ok: true, status: "declined" });
   }
   return reply(400, { error: "Unknown choice." });
+}
+
+// ─── Déise Sounds: the Music library, record of the week, artist requests ─
+async function musicLibraryId(): Promise<string | null> {
+  const cached = await getSetting<{ at: number; id: string | null }>("music_library");
+  if (cached && Date.now() - cached.at < 24 * 3600000) return cached.id;
+  const res = await jf("/Library/VirtualFolders");
+  if (!res.ok) throw new Error(`virtual folders ${res.status}`);
+  const folders = await res.json() as Array<{ ItemId: string; Name: string; CollectionType?: string }>;
+  const id = folders.find((f) => f.CollectionType === "music")?.ItemId ?? null;
+  await setSetting("music_library", { at: Date.now(), id });
+  return id;
+}
+
+// MusicBrainz ids and lower-case names of the album artists on the shelves (cached for 6 hours)
+async function musicIndex(): Promise<{ mbids: string[]; names: string[] }> {
+  const cached = await getSetting<{ at: number; mbids: string[]; names: string[] }>("music_index");
+  if (cached && Date.now() - cached.at < 6 * 3600000) return cached;
+  const lib = await musicLibraryId();
+  const res = await jf(`/Artists/AlbumArtists?Fields=ProviderIds&EnableImages=false&EnableUserData=false${lib ? `&ParentId=${lib}` : ""}`);
+  if (!res.ok) throw new Error(`album artists ${res.status}`);
+  const { Items } = await res.json() as { Items: JfItem[] };
+  const out = { at: Date.now(), mbids: [] as string[], names: [] as string[] };
+  for (const i of Items) {
+    const id = i.ProviderIds?.MusicBrainzArtist;
+    if (id) out.mbids.push(id.toLowerCase());
+    out.names.push(i.Name.toLowerCase());
+  }
+  await setSetting("music_index", out);
+  return out;
+}
+const onShelves = (idx: { mbids: string[]; names: string[] } | null, mbid: string, name: string) =>
+  !!idx && (idx.mbids.includes(mbid) || idx.names.includes(name.toLowerCase()));
+
+const album = (i: JfItem) => ({ id: i.Id, name: i.Name, artist: i.AlbumArtist ?? null, year: i.ProductionYear ?? null });
+
+// 1) an album in the "Record of the week" collection, 2) otherwise one album from the shelves, the same all week
+async function recordOfWeek(lib: string) {
+  let pick: string | null = null, why = "This week's pick from the shelves";
+  const box = await jf(`/Items?Recursive=true&IncludeItemTypes=BoxSet&SearchTerm=${encodeURIComponent(RECORD_COLLECTION)}`);
+  if (box.ok) {
+    const set = (await box.json() as { Items: JfItem[] }).Items.find((i) => i.Name.toLowerCase() === RECORD_COLLECTION.toLowerCase());
+    if (set) {
+      const inside = await jf(`/Items?ParentId=${set.Id}&IncludeItemTypes=MusicAlbum&Limit=1`);
+      if (inside.ok) { const a = (await inside.json() as { Items: JfItem[] }).Items[0]; if (a) { pick = a.Id; why = "Chosen by the projectionist"; } }
+    }
+  }
+  if (!pick) {
+    const week = isoWeek();
+    const cached = await getSetting<{ week: string; id: string }>("record");
+    if (cached?.week === week) pick = cached.id;
+    else {
+      const base = `/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=SortName&EnableImages=false&EnableUserData=false`;
+      const head = await jf(`${base}&Limit=0`);
+      const total = head.ok ? ((await head.json()) as { TotalRecordCount?: number }).TotalRecordCount ?? 0 : 0;
+      if (total) {
+        const at = parseInt((await sha256(`record:${week}`)).slice(0, 8), 16) % total;
+        const one = await jf(`${base}&StartIndex=${at}&Limit=1`);
+        const a = one.ok ? (await one.json() as { Items: JfItem[] }).Items[0] : null;
+        if (a) { pick = a.Id; await setSetting("record", { week, id: pick }); }
+      }
+    }
+  }
+  if (!pick) return null;
+  const res = await jf(`/Items?Ids=${encodeURIComponent(pick)}&Fields=ChildCount&EnableUserData=false`);
+  const i = res.ok ? (await res.json() as { Items: JfItem[] }).Items[0] : null;
+  if (!i) return null;
+  return { ...album(i), tracks: i.ChildCount ?? null, minutes: i.RunTimeTicks ? Math.round(i.RunTimeTicks / 600000000) : null, why };
+}
+
+async function lidarrListKey() {
+  let k = await getSetting<string>("lidarr_list_key");
+  if (!k) { k = randomToken(); await setSetting("lidarr_list_key", k); }
+  return k;
+}
+
+async function music(m: Member, requests: ReqRow[]) {
+  const lib = await musicLibraryId();
+  if (!lib) return null;
+  const [recentRes, record, open, listKey] = await Promise.all([
+    jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`),
+    recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }),
+    getSetting<boolean>("music_requests_open"),
+    m.is_admin ? lidarrListKey() : Promise.resolve(null),
+  ]);
+  const recent = recentRes.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
+  return {
+    library: lib, record, recent,
+    requestsOpen: open !== false,
+    requests: requests.filter((r) => r.media_type === "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 30).map(boardRow(m)),
+    // Admins only: the address to paste into Lidarr → Settings → Import Lists → Custom List
+    lidarrList: listKey ? `${env("SUPABASE_URL")}/functions/v1/deise-members?lidarr=${listKey}` : undefined,
+  };
+}
+
+const mb = (path: string) => fetch(`https://musicbrainz.org/ws/2${path}`, { headers: { "User-Agent": MB_AGENT, "Accept": "application/json" } });
+
+async function musicSearch(_m: Member, body: Record<string, unknown>) {
+  const q = clean(body.q, 80);
+  if (q.length < 2) return reply(200, { results: [] });
+  const res = await mb(`/artist?query=${encodeURIComponent(q)}&limit=10&fmt=json`);
+  if (!res.ok) return reply(502, { error: "Search isn't working right now. Try again in a minute." });
+  const { artists } = await res.json() as { artists?: Array<{ id: string; name: string; score?: number; disambiguation?: string; country?: string; type?: string }> };
+  const [idx, open] = await Promise.all([
+    musicIndex().catch(() => null),
+    db.from("deise_requests").select("mbid").eq("media_type", "artist").in("status", ["asked", "approved"]),
+  ]);
+  const asked = new Set((open.data ?? []).map((r) => r.mbid));
+  return reply(200, {
+    results: (artists ?? []).filter((a) => (a.score ?? 100) >= 50).slice(0, 8).map((a) => ({
+      mbid: a.id, name: clean(a.name, 120), disambiguation: clean(a.disambiguation, 80) || null,
+      country: a.country ?? null, type: a.type ?? null, have: onShelves(idx, a.id, a.name), asked: asked.has(a.id),
+    })),
+  });
+}
+
+async function requestArtist(m: Member, body: Record<string, unknown>) {
+  const mbid = String(body.mbid ?? "").toLowerCase();
+  if (!MBID.test(mbid)) return reply(400, { error: "Pick an artist from the search." });
+  if (!ADMIN_EMAIL) return reply(500, { error: "Requests aren't set up yet." });
+  if ((await getSetting<boolean>("music_requests_open")) === false) return reply(403, { error: "Music requests are closed for now." });
+
+  const since = new Date(Date.now() - 86400000).toISOString();
+  const { count } = await db.from("deise_requests").select("id", { count: "exact", head: true }).eq("user_id", m.user_id).gte("created_at", since);
+  if ((count ?? 0) >= 5) return reply(429, { error: "That's 5 requests today. Try again tomorrow." });
+
+  const det = await mb(`/artist/${mbid}?fmt=json`);
+  if (!det.ok) return reply(404, { error: "Couldn't find that artist." });
+  const a = await det.json() as { name?: string; disambiguation?: string; country?: string };
+  const name = clean(a.name, 200);
+  if (!name) return reply(404, { error: "Couldn't find that artist." });
+  if (onShelves(await musicIndex().catch(() => null), mbid, name)) return reply(409, { error: "Good news: they're already on the shelves." });
+
+  const key = randomToken();
+  const { data: row, error } = await db.from("deise_requests").insert({
+    user_id: m.user_id, user_name: m.user_name, tmdb_id: null, mbid, media_type: "artist", title: name,
+    year: null, poster_path: null, decide_hash: await sha256(key),
+  }).select("id").single();
+  if (error) {
+    if (error.code === "23505") return reply(409, { error: "Someone has already asked for them." });
+    throw new Error(error.message);
+  }
+
+  const about = [clean(a.disambiguation, 80), a.country ?? ""].filter(Boolean).join(", ");
+  const link = `${DECIDE_PAGE}?id=${row.id}&key=${key}`;
+  await sendEmail(ADMIN_EMAIL, `Music request: ${name} from ${m.user_name}`, emailShell(`
+<p><b>${escapeHtml(m.user_name)}</b> asked for the artist <b>${escapeHtml(name)}</b>${about ? ` (${escapeHtml(about)})` : ""} for Déise Sounds.</p>
+<p><a href="https://musicbrainz.org/artist/${mbid}" style="color:#f0d48a">See them on MusicBrainz</a></p>
+<p><a href="${link}" style="display:inline-block;background:#d6aa52;color:#2a0a0e;padding:12px 18px;border-radius:8px;text-decoration:none;font-weight:bold">Approve or decline</a></p>
+<p style="font-size:13px;color:#d9c3a0">Approving puts them on the Lidarr list: Lidarr fetches their studio albums, and new albums as they come out.</p>`));
+  return reply(200, { ok: true });
+}
+
+// Lidarr's Custom List reads this: the artists approved for Déise Sounds
+async function lidarrList(given: string) {
+  const key = await getSetting<string>("lidarr_list_key");
+  if (!key || !/^[a-f0-9]{64}$/.test(given) || await sha256(given) !== await sha256(key)) return reply(404, { error: "Not found." });
+  const { data } = await db.from("deise_requests").select("mbid").eq("media_type", "artist").in("status", ["approved", "ready"]);
+  const list = [...new Set((data ?? []).map((r) => r.mbid).filter(Boolean))].map((id) => ({ MusicBrainzId: id }));
+  return new Response(JSON.stringify(list), { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
 }
 
 // ─── house picks and invites ────────────────────────────────────────
@@ -695,6 +874,7 @@ Deno.serve(async (req) => {
     const to = `${DECIDE_PAGE}?id=${encodeURIComponent(url.searchParams.get("decide") ?? "")}&key=${encodeURIComponent(url.searchParams.get("key") ?? "")}`;
     return new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store" } });
   }
+  if (req.method === "GET" && url.searchParams.has("lidarr")) return await lidarrList(url.searchParams.get("lidarr") ?? "");
   if (req.method !== "POST") return reply(405, { error: "Method not allowed" });
 
   let body: Record<string, unknown>;
@@ -711,6 +891,7 @@ Deno.serve(async (req) => {
     switch (body.action) {
       case "home": return await home(m);
       case "search": return await search(m, body);
+      case "music-search": return await musicSearch(m, body);
       case "request": return await request(m, body);
       case "pick": return await pick(m, body);
       case "invite": return await invite(m, body);
