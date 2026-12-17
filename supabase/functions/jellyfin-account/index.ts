@@ -237,6 +237,16 @@ async function signup(body: Record<string, string>, ipHash: string) {
     return await rollback("Couldn't finish setting up the account.", `Policy ${policyRes.status}: ${await policyRes.text()}`);
   }
 
+  // Music libraries (Déise Sounds) stay out of the home screen's "Recently added" rows; Finamp still sees them
+  const musicIds: string[] = [];
+  try {
+    const vf = await jf(`/Library/VirtualFolders`);
+    if (vf.ok) for (const f of await vf.json() as Array<{ CollectionType?: string; ItemId?: string }>) {
+      if (f.CollectionType === "music" && f.ItemId) musicIds.push(f.ItemId);
+    }
+  } catch { /* not worth failing a signup over */ }
+  const latestExcludes = [...new Set([...((user.Configuration?.LatestItemsExcludes as string[] | undefined) ?? []), ...musicIds])];
+
   // Playback/display preferences — same as "Bayan"; English audio first, English subtitles only for foreign audio, forced ones shown automatically
   const configRes = await jf(`/Users/${user.Id}/Configuration`, {
     method: "POST",
@@ -251,6 +261,7 @@ async function signup(body: Record<string, string>, ipHash: string) {
       EnableNextEpisodeAutoPlay: true,
       HidePlayedInLatest: true,
       DisplayMissingEpisodes: false,
+      LatestItemsExcludes: latestExcludes,
     }),
   });
   if (!configRes.ok) {
