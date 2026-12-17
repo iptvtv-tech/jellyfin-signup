@@ -359,6 +359,7 @@ async function home(m: Member) {
     picks: shownPicks.slice(0, 12),
     games: await games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
     tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
+    kids: { open: await kidsOpen().catch(() => false), kid: m.is_kid },
     music: await music(m, requests).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
   });
 }
@@ -1015,6 +1016,80 @@ async function arcadeGotw(m: Member, body: Record<string, unknown>) {
   return reply(200, { ok: true, arcade: await arcade(m) });
 }
 
+// ─── Déise Kids: the puppet-theatre room ────────────────────────────
+// Everything is read AS the member (/Users/{id}/Items), so a kids' account's own age limit in the
+// Picture House always applies, and on top of that only titles with a children's rating are shown,
+// so a grown-up opening the room sees what the kids see. The room stays shut (admins only) until the
+// "kids_open" setting is switched on from the room itself.
+const KID_RATINGS = new Set(["G", "U", "PG", "IE-G", "IE-PG", "TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG"]);
+const KIDS_SONGS_COLLECTION = "Kids songs";
+const KID_GAMES = ["neon-snake", "feather-dash", "prism-breaker", "crazy-putt", "snake-escape-puzzle", "neon-beat",
+  "tower-topple", "bubble-blitz", "pinball-blast", "eggspress", "tc-pixel-craft", "lily-hop", "vine-swing", "orbit-hopper"];
+const kidOk = (i: JfItem) => KID_RATINGS.has((i.OfficialRating ?? "").trim().toUpperCase());
+
+// A shuffle that stays the same all day (so the room doesn't jump about between visits) and changes tomorrow
+async function dayShuffle<T>(list: T[], salt: string): Promise<T[]> {
+  const seed = await sha256(`kids:${salt}:${new Date().toISOString().slice(0, 10)}`);
+  let s = parseInt(seed.slice(0, 8), 16) || 1;
+  const rnd = () => ((s = (Math.imul(s ^ (s >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) >>> 0) / 4294967296);
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [out[i], out[j]] = [out[j], out[i]]; }
+  return out;
+}
+
+async function kidsOpen() { return !!(await getSetting<boolean>("kids_open")); }
+
+async function kids(m: Member) {
+  const open = await kidsOpen();
+  if (!open && !m.is_admin) return reply(200, { kids: { open: false } });
+  const fields = "Fields=OfficialRating,Genres,Overview&EnableUserData=false&EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1";
+  const mine = (q: string) => jf(`/Users/${m.user_id}/Items?Recursive=true&${fields}&${q}`)
+    .then(async (r) => r.ok ? ((await r.json()) as { Items: JfItem[] }).Items : []).catch(() => [] as JfItem[]);
+  const lib = await musicLibraryId().catch(() => null);
+  const [films, cartoons, newest, songBox, arcadeList] = await Promise.all([
+    mine(`IncludeItemTypes=Movie&Genres=${encodeURIComponent("Family|Animation")}&Limit=3000`),
+    mine(`IncludeItemTypes=Series&Genres=${encodeURIComponent("Animation|Kids|Children|Family")}&Limit=1000`),
+    mine(`IncludeItemTypes=Movie,Series&Genres=${encodeURIComponent("Family|Animation|Kids|Children")}&SortBy=DateCreated&SortOrder=Descending&Limit=60`),
+    mine(`IncludeItemTypes=BoxSet&SearchTerm=${encodeURIComponent(KIDS_SONGS_COLLECTION)}&Limit=5`),
+    arcadeGames().catch(() => [] as ArcadeGame[]),
+  ]);
+
+  // Songs: albums in a "Kids songs" collection if there is one, otherwise albums with a children's genre
+  let songs: JfItem[] = [];
+  const set = songBox.find((b) => b.Name.toLowerCase() === KIDS_SONGS_COLLECTION.toLowerCase());
+  if (set) songs = await mine(`ParentId=${set.Id}&IncludeItemTypes=MusicAlbum&SortBy=SortName&Limit=200`);
+  else if (lib) {
+    const gr = await jf(`/Genres?ParentId=${lib}&EnableImages=false&Limit=2000`).catch(() => null);
+    const names = gr?.ok ? ((await gr.json()) as { Items: Array<{ Name: string }> }).Items.map((g) => g.Name)
+      .filter((n) => /child|kid|nursery|lullab|disney/i.test(n)) : [];
+    if (names.length) songs = await mine(`ParentId=${lib}&IncludeItemTypes=MusicAlbum&Genres=${encodeURIComponent(names.join("|"))}&SortBy=SortName&Limit=200`);
+  }
+
+  const tile = (i: JfItem) => ({ id: i.Id, name: i.Name, year: i.ProductionYear ?? null, backdrop: (i.BackdropImageTags ?? []).length > 0 });
+  const okFilms = films.filter(kidOk), okCartoons = cartoons.filter(kidOk);
+  const shuffled = await dayShuffle(okFilms, "films");
+  const star = shuffled.find((f) => (f.BackdropImageTags ?? []).length > 0) ?? shuffled[0] ?? null;
+  const byId = new Map(arcadeList.map((g) => [g.id, g]));
+  return reply(200, {
+    kids: {
+      open, kid: m.is_kid, admin: m.is_admin,
+      today: star ? { ...tile(star), rating: star.OfficialRating ?? null, minutes: star.RunTimeTicks ? Math.round(star.RunTimeTicks / 600000000) : null, overview: clean(star.Overview, 300) } : null,
+      newest: newest.filter(kidOk).slice(0, 12).map(tile),
+      films: shuffled.slice(0, 120).map(tile),
+      cartoons: (await dayShuffle(okCartoons, "cartoons")).slice(0, 80).map(tile),
+      songs: songs.slice(0, 80).map((a) => ({ id: a.Id, name: a.Name, artist: a.AlbumArtist ?? "", year: a.ProductionYear ?? null })),
+      games: KID_GAMES.map((id) => byId.get(id)).filter(Boolean).map((g) => ({ id: g!.id, title: g!.title, color: g!.color })),
+      counts: { films: okFilms.length, cartoons: okCartoons.length },
+    },
+  });
+}
+
+async function kidsSwitch(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Only admins can open or close the Kids room." });
+  await setSetting("kids_open", body.open === true);
+  return reply(200, { open: body.open === true });
+}
+
 // ─── linking the jellyfish TMDb list (admins only, once) ─────────────
 async function tmdbConnect(m: Member) {
   if (!m.is_admin) return reply(403, { error: "Admins only." });
@@ -1084,6 +1159,8 @@ Deno.serve(async (req) => {
       case "arcade-board": return await arcadeBoard(m, body);
       case "arcade-score": return await arcadeScore(m, body);
       case "arcade-gotw": return await arcadeGotw(m, body);
+      case "kids": return await kids(m);
+      case "kids-open": return await kidsSwitch(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
