@@ -834,6 +834,187 @@ async function gameScore(m: Member, body: Record<string, unknown>) {
   return reply(200, { ok: true, games: await games(m) });
 }
 
+// ─── TC Arcade, live (same database: tables games, scores, game_sessions belong to tcarcade.com) ──
+const ARCADE = "https://tcarcade.com";
+type ArcadeGame = { id: string; title: string; color: string; genres: string[] };
+
+// The games that have a page at tcarcade.com/games/<id>/, read from its games list once a day
+async function arcadeGames(): Promise<ArcadeGame[]> {
+  const cached = await getSetting<{ at: number; list: ArcadeGame[] }>("arcade_games");
+  if (cached && Date.now() - cached.at < 86400000 && cached.list.length) return cached.list;
+  try {
+    const res = await fetch(`${ARCADE}/games/`, { headers: { "User-Agent": "DeiseMembers/1.0" } });
+    if (!res.ok) throw new Error(`games page ${res.status}`);
+    const html = await res.text();
+    const { data: rows } = await db.from("games").select("id, title");
+    const titles = new Map((rows ?? []).map((r) => [r.id as string, r.title as string]));
+    const seen = new Set<string>(), list: ArcadeGame[] = [];
+    for (const a of html.matchAll(/<a class="game-card"[^>]*>/g)) {
+      const tag = a[0];
+      const id = /data-game="([a-z0-9-]{2,40})"/.exec(tag)?.[1];
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const color = /--c:(#[0-9a-fA-F]{3,8})/.exec(tag)?.[1] ?? "#d6aa52";
+      const genres = (/data-genres="([a-z0-9 -]*)"/.exec(tag)?.[1] ?? "").split(" ").filter(Boolean);
+      list.push({ id, title: titles.get(id) ?? id.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()), color, genres });
+    }
+    if (!list.length) throw new Error("no games found on the games page");
+    await setSetting("arcade_games", { at: Date.now(), list });
+    return list;
+  } catch (e) {
+    if (cached?.list.length) return cached.list;
+    throw e;
+  }
+}
+
+// Game of the week: the "arcade_gotw" setting if an admin set one, otherwise picked from the week number
+async function gameOfWeek(list: ArcadeGame[]) {
+  const pinned = await getSetting<{ week: string; id: string }>("arcade_gotw");
+  const week = isoWeek();
+  if (pinned?.week === week && list.some((g) => g.id === pinned.id)) return list.find((g) => g.id === pinned.id)!;
+  const at = parseInt((await sha256(`arcade:${week}`)).slice(0, 8), 16) % list.length;
+  return list[at];
+}
+
+type ArcadeRow = { game: string; name: string; score: number; created_at: string };
+const bestPerName = (rows: ArcadeRow[], limit = 10) => {
+  const best = new Map<string, ArcadeRow>();
+  for (const r of rows) {
+    const k = r.name.toLowerCase(), had = best.get(k);
+    if (!had || r.score > had.score || (r.score === had.score && r.created_at < had.created_at)) best.set(k, r);
+  }
+  return [...best.values()].sort((a, b) => b.score - a.score || a.created_at.localeCompare(b.created_at)).slice(0, limit)
+    .map((r, i) => ({ place: i + 1, name: r.name, score: r.score, at: r.created_at }));
+};
+
+// Monday 00:00 UTC of this week
+function weekStart() {
+  const d = new Date(); const day = d.getUTCDay() || 7;
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + 1)).toISOString();
+}
+
+// Everything the cabinet shows: game list, game of the week (TC board + Déise board), ticker, hot games, Déise board
+async function arcade(m: Member) {
+  const list = await arcadeGames();
+  const ids = new Set(list.map((g) => g.id));
+  const title = (id: string) => list.find((g) => g.id === id)?.title ?? id;
+  const gotw = await gameOfWeek(list);
+  const since7 = new Date(Date.now() - 7 * 86400000).toISOString(), wk = weekStart();
+  const [recent, week, gotwAll, deise] = await Promise.all([
+    db.from("scores").select("game, name, score, created_at").eq("mode", "normal").order("created_at", { ascending: false }).limit(40),
+    db.from("scores").select("game").eq("mode", "normal").gte("created_at", since7).limit(5000),
+    db.from("scores").select("game, name, score, created_at").eq("game", gotw.id).eq("mode", "normal").gte("created_at", wk).order("score", { ascending: false }).limit(500),
+    db.from("deise_arcade_scores").select("user_id, user_name, game, score, created_at").eq("mode", "normal").order("score", { ascending: false }).limit(5000),
+  ]);
+
+  // Ticker: newest scores; a score that's the best this game has ever had is a NEW HIGH SCORE
+  const tick = ((recent.data ?? []) as ArcadeRow[]).filter((r) => ids.has(r.game)).slice(0, 12);
+  const tops = new Map<string, number>();
+  await Promise.all([...new Set(tick.map((r) => r.game))].map(async (g) => {
+    const { data } = await db.from("scores").select("score").eq("game", g).eq("mode", "normal").order("score", { ascending: false }).limit(1);
+    tops.set(g, (data?.[0]?.score as number) ?? 0);
+  }));
+  const ticker = tick.map((r) => ({ game: r.game, title: title(r.game), name: r.name, score: r.score, at: r.created_at, top: r.score >= (tops.get(r.game) ?? Infinity) }));
+
+  // Hot right now: most plays saved in the last 7 days
+  const count: Record<string, number> = {};
+  for (const r of week.data ?? []) if (ids.has(r.game as string)) count[r.game as string] = (count[r.game as string] ?? 0) + 1;
+  const hot = Object.entries(count).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([id, n]) => ({ id, title: title(id), plays: n }));
+
+  // Déise boards: best per member, for the game of the week (this week) and overall (all games, total of personal bests)
+  type D = { user_id: string; user_name: string; game: string; score: number; created_at: string };
+  const drows = (deise.data ?? []) as D[];
+  const memberBest = (rows: D[]) => {
+    const best = new Map<string, D>();
+    for (const r of rows) { const h = best.get(r.user_id); if (!h || r.score > h.score) best.set(r.user_id, r); }
+    return [...best.values()].sort((a, b) => b.score - a.score).slice(0, 10)
+      .map((r, i) => ({ place: i + 1, name: r.user_id === m.user_id ? "You" : r.user_name, score: r.score, mine: r.user_id === m.user_id }));
+  };
+  const champs: Record<string, { name: string; games: number; plays: number; mine: boolean }> = {};
+  const bestByGame = new Map<string, D>();
+  for (const r of drows) { const h = bestByGame.get(r.game); if (!h || r.score > h.score) bestByGame.set(r.game, r); }
+  for (const r of drows) {
+    const c = champs[r.user_id] ??= { name: r.user_id === m.user_id ? "You" : r.user_name, games: 0, plays: 0, mine: r.user_id === m.user_id };
+    c.plays++;
+  }
+  for (const r of bestByGame.values()) champs[r.user_id].games++;
+
+  return {
+    games: list,
+    gotw: {
+      ...gotw,
+      board: bestPerName((gotwAll.data ?? []) as ArcadeRow[]),
+      deise: memberBest(drows.filter((r) => r.game === gotw.id && r.created_at >= wk)),
+    },
+    ticker, hot,
+    deise: {
+      records: [...bestByGame.values()].sort((a, b) => title(a.game).localeCompare(title(b.game))).slice(0, 60)
+        .map((r) => ({ game: r.game, title: title(r.game), name: r.user_id === m.user_id ? "You" : r.user_name, score: r.score, mine: r.user_id === m.user_id })),
+      champs: Object.values(champs).sort((a, b) => b.games - a.games || b.plays - a.plays).slice(0, 10),
+    },
+  };
+}
+
+// One game's TC Arcade board (best per name): today and all time, plus the Déise board for it
+async function arcadeBoard(m: Member, body: Record<string, unknown>) {
+  const id = clean(body.game, 40);
+  const list = await arcadeGames();
+  if (!list.some((g) => g.id === id)) return reply(404, { error: "That game isn't in the arcade." });
+  const now = new Date(), today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+  const [all, day, deise] = await Promise.all([
+    db.from("scores").select("game, name, score, created_at").eq("game", id).eq("mode", "normal").order("score", { ascending: false }).limit(300),
+    db.from("scores").select("game, name, score, created_at").eq("game", id).eq("mode", "normal").gte("created_at", today).order("score", { ascending: false }).limit(300),
+    db.from("deise_arcade_scores").select("user_id, user_name, score").eq("game", id).eq("mode", "normal").order("score", { ascending: false }).limit(300),
+  ]);
+  const seen = new Set<string>(), mine: Array<{ place: number; name: string; score: number; mine: boolean }> = [];
+  for (const r of deise.data ?? []) {
+    if (seen.has(r.user_id as string)) continue;
+    seen.add(r.user_id as string);
+    const me = r.user_id === m.user_id;
+    mine.push({ place: mine.length + 1, name: me ? "You" : r.user_name as string, score: r.score as number, mine: me });
+    if (mine.length === 10) break;
+  }
+  return reply(200, { game: id, all: bestPerName((all.data ?? []) as ArcadeRow[]), today: bestPerName((day.data ?? []) as ArcadeRow[]), deise: mine });
+}
+
+// A game finished inside the cabinet: the game sent its run ticket (TC Arcade's start_game) and score.
+// The same checks as TC Arcade's own submit_score_v2, so the Déise board is as fair as its boards.
+async function arcadeScore(m: Member, body: Record<string, unknown>) {
+  const session = String(body.session ?? "");
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session)) return reply(400, { error: "That game can't be counted." });
+  const score = Number(body.score), level = Number(body.level ?? 1);
+  if (!Number.isInteger(score) || score < 0 || !Number.isInteger(level) || level < 1 || level > 1000) return reply(400, { error: "That game can't be counted." });
+  const { data: s } = await db.from("game_sessions").select("id, game, mode, started_at").eq("id", session).maybeSingle();
+  if (!s) return reply(400, { error: "That game has expired." });
+  if (s.game !== clean(body.game, 40)) return reply(400, { error: "That game can't be counted." });
+  const ms = Date.now() - new Date(s.started_at as string).getTime();
+  if (ms < 3000) return reply(400, { error: "That game was too short to count." });
+  if (ms > 3 * 3600 * 1000) return reply(400, { error: "That game has expired." });
+  const { data: g } = await db.from("games").select("max_points_per_second").eq("id", s.game).maybeSingle();
+  if (!g || score > Number(g.max_points_per_second) * (ms / 1000) + 5000) return reply(400, { error: "Score rejected." });
+  const { error } = await db.from("deise_arcade_scores").insert({
+    session, user_id: m.user_id, user_name: m.user_name, game: s.game, mode: s.mode ?? "normal", score, level, duration_ms: ms,
+  });
+  if (error) {
+    if (error.code === "23505") return reply(200, { ok: true, already: true });
+    throw error;
+  }
+  const { data: best } = await db.from("deise_arcade_scores").select("score").eq("user_id", m.user_id).eq("game", s.game).eq("mode", s.mode ?? "normal")
+    .order("score", { ascending: false }).limit(1);
+  const { count } = await db.from("deise_arcade_scores").select("user_id", { count: "exact", head: true }).eq("game", s.game).eq("mode", s.mode ?? "normal").gt("score", score);
+  return reply(200, { ok: true, best: (best?.[0]?.score as number) ?? score, personalBest: ((best?.[0]?.score as number) ?? score) <= score, ahead: count ?? 0 });
+}
+
+// Admins can pin the game of the week
+async function arcadeGotw(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  const id = clean(body.game, 40);
+  if (!id) { await db.from("deise_settings").delete().eq("key", "arcade_gotw"); return reply(200, { ok: true, arcade: await arcade(m) }); }
+  if (!(await arcadeGames()).some((g) => g.id === id)) return reply(404, { error: "That game isn't in the arcade." });
+  await setSetting("arcade_gotw", { week: isoWeek(), id });
+  return reply(200, { ok: true, arcade: await arcade(m) });
+}
+
 // ─── linking the jellyfish TMDb list (admins only, once) ─────────────
 async function tmdbConnect(m: Member) {
   if (!m.is_admin) return reply(403, { error: "Admins only." });
@@ -899,6 +1080,10 @@ Deno.serve(async (req) => {
       case "game-night": return await gameNight(m, body);
       case "game-going": return await gameGoing(m, body);
       case "game-score": return await gameScore(m, body);
+      case "arcade": return reply(200, { arcade: await arcade(m) });
+      case "arcade-board": return await arcadeBoard(m, body);
+      case "arcade-score": return await arcadeScore(m, body);
+      case "arcade-gotw": return await arcadeGotw(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
