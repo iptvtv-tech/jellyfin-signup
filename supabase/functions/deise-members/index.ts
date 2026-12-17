@@ -6,12 +6,16 @@
 // POST JSON with an "action":
 //   { action: "login", username, password }          -> { token, name, admin }
 //   { action: "logout", token }
-//   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks
+//   { action: "home", token }                         -> featured film, recently added, notices, requests, house picks, games
 //   { action: "search", token, q }                    -> TMDb matches for the requests board
 //   { action: "request", token, tmdb_id, media_type }  -> emails the owner an approve / decline link (media_type movie, tv or collection)
 //   { action: "pick", token, item_id }                 -> toggles the member's house pick on a film or show
 //   { action: "invite", token, friend_name, note }     -> emails the owner an invite request
 //   { action: "notice", token, body, until? } / { action: "notice", token, remove: id }  -> admin only: noticeboard
+//   { action: "game-night", token, date, time?, game, url?, note? } / { ..., remove: id }  -> admin only: games nights
+//   { action: "game-going", token, night_id }          -> toggles the member's "I'm in" for a games night
+//   { action: "game-score", token, night_id, score }   -> the member's best score (on the night and 2 days after);
+//                                                         admins can pass remove_user instead to take a score off
 //   { action: "tmdb-connect", token }                  -> admin only: start linking the jellyfish TMDb list
 //   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
 //   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
@@ -345,6 +349,7 @@ async function home(m: Member) {
       by: r.user_id === m.user_id ? "You" : r.user_name, date: r.created_at,
     })),
     picks: shownPicks.slice(0, 12),
+    games: await games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
     tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
   });
 }
@@ -533,6 +538,123 @@ async function notice(m: Member, body: Record<string, unknown>) {
   return reply(200, { ok: true });
 }
 
+// ─── Déise Games: games nights, "I'm in" and scores ─────────────────
+// Dates are Irish dates. Scores can be entered on the night and for two days after; the best one counts.
+const irishDate = (d = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Dublin" }).format(d);
+const addDays = (day: string, n: number) => new Date(Date.parse(`${day}T12:00:00Z`) + n * 86400000).toISOString().slice(0, 10);
+const SCORE_DAYS = 2;
+
+type Night = { id: number; play_on: string; starts_at: string | null; game: string; game_url: string | null; note: string | null };
+type Score = { night_id: number; user_id: string; user_name: string; score: number };
+
+async function games(m: Member) {
+  const today = irishDate();
+  const [up, past, allScores, ended] = await Promise.all([
+    db.from("deise_game_nights").select("id, play_on, starts_at, game, game_url, note").gte("play_on", today).order("play_on").order("starts_at").limit(6),
+    db.from("deise_game_nights").select("id, play_on, starts_at, game, game_url, note").lt("play_on", today).order("play_on", { ascending: false }).limit(4),
+    db.from("deise_game_scores").select("night_id, user_id, user_name, score").limit(10000),
+    db.from("deise_game_nights").select("id").lt("play_on", today).limit(5000),
+  ]);
+  const nights = [...(up.data ?? []), ...(past.data ?? [])] as Night[];
+  const going = nights.length
+    ? (await db.from("deise_game_going").select("night_id, user_id, user_name").in("night_id", nights.map((n) => n.id))).data ?? []
+    : [];
+  const scores = (allScores.data ?? []) as Score[];
+  const byNight = (id: number) => scores.filter((s) => s.night_id === id).sort((a, b) => b.score - a.score);
+
+  const show = (n: Night) => {
+    const board = byNight(n.id);
+    const mine = board.find((s) => s.user_id === m.user_id);
+    const who = going.filter((g) => g.night_id === n.id);
+    return {
+      id: n.id, date: n.play_on, time: n.starts_at, game: n.game, url: n.game_url, note: n.note,
+      today: n.play_on === today, over: n.play_on < today,
+      scoring: n.play_on <= today && n.play_on >= addDays(today, -SCORE_DAYS),
+      going: who.map((g) => (g.user_id === m.user_id ? "You" : g.user_name)), imIn: who.some((g) => g.user_id === m.user_id),
+      board: board.slice(0, 10).map((s, i) => ({ place: i + 1, name: s.user_id === m.user_id ? "You" : s.user_name, score: s.score, mine: s.user_id === m.user_id, uid: m.is_admin ? s.user_id : undefined })),
+      myScore: mine?.score ?? null,
+    };
+  };
+
+  // League table: a win is the top score on a night that has ended; ties share the win
+  const endedIds = new Set((ended.data ?? []).map((n) => n.id as number));
+  const top: Record<number, number> = {};
+  for (const s of scores) if (endedIds.has(s.night_id)) top[s.night_id] = Math.max(top[s.night_id] ?? -1, s.score);
+  const league: Record<string, { name: string; wins: number; played: number; mine: boolean }> = {};
+  for (const s of scores) {
+    if (!endedIds.has(s.night_id)) continue;
+    const row = league[s.user_id] ??= { name: s.user_name, wins: 0, played: 0, mine: s.user_id === m.user_id };
+    row.played++;
+    if (s.score === top[s.night_id]) row.wins++;
+  }
+  return {
+    today,
+    upcoming: (up.data ?? []).map((n) => show(n as Night)),
+    recent: (past.data ?? []).map((n) => show(n as Night)),
+    league: Object.values(league).sort((a, b) => b.wins - a.wins || b.played - a.played).slice(0, 15)
+      .map((r) => ({ ...r, name: r.mine ? "You" : r.name })),
+  };
+}
+
+async function gameNight(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (body.remove !== undefined) {
+    const id = Number(body.remove);
+    if (!Number.isInteger(id)) return reply(400, { error: "Invalid games night." });
+    await db.from("deise_game_nights").delete().eq("id", id);
+    return reply(200, { ok: true, games: await games(m) });
+  }
+  const today = irishDate();
+  const date = clean(body.date, 10), time = clean(body.time, 5), game = clean(body.game, 80);
+  const url = clean(body.url, 300), note = clean(body.note, 300);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today || date > addDays(today, 366)) return reply(400, { error: "Pick a date from today on." });
+  if (time && !/^[0-2]\d:[0-5]\d$/.test(time)) return reply(400, { error: "Pick a start time, or leave it empty." });
+  if (game.length < 2) return reply(400, { error: "Which game?" });
+  if (url) {
+    let ok = false;
+    try { ok = new URL(url).protocol === "https:"; } catch { /* not a link */ }
+    if (!ok) return reply(400, { error: "The game link must start with https://" });
+  }
+  await db.from("deise_game_nights").insert({ play_on: date, starts_at: time || null, game, game_url: url || null, note: note || null });
+  return reply(200, { ok: true, games: await games(m) });
+}
+
+async function nightById(id: unknown) {
+  const n = Number(id);
+  if (!Number.isInteger(n)) return null;
+  const { data } = await db.from("deise_game_nights").select("id, play_on").eq("id", n).maybeSingle();
+  return data as { id: number; play_on: string } | null;
+}
+
+async function gameGoing(m: Member, body: Record<string, unknown>) {
+  const n = await nightById(body.night_id);
+  if (!n) return reply(404, { error: "That games night has gone." });
+  if (n.play_on < irishDate()) return reply(400, { error: "That night is over." });
+  const { data: had } = await db.from("deise_game_going").select("night_id").eq("night_id", n.id).eq("user_id", m.user_id).maybeSingle();
+  if (had) await db.from("deise_game_going").delete().eq("night_id", n.id).eq("user_id", m.user_id);
+  else await db.from("deise_game_going").insert({ night_id: n.id, user_id: m.user_id, user_name: m.user_name });
+  return reply(200, { ok: true, games: await games(m) });
+}
+
+async function gameScore(m: Member, body: Record<string, unknown>) {
+  const n = await nightById(body.night_id);
+  if (!n) return reply(404, { error: "That games night has gone." });
+  if (body.remove_user !== undefined) {           // admins can take a score off the board
+    if (!m.is_admin) return reply(403, { error: "Admins only." });
+    await db.from("deise_game_scores").delete().eq("night_id", n.id).eq("user_id", clean(body.remove_user, 64));
+    return reply(200, { ok: true, games: await games(m) });
+  }
+  const today = irishDate();
+  if (n.play_on > today) return reply(400, { error: "Scores open on the night." });
+  if (n.play_on < addDays(today, -SCORE_DAYS)) return reply(400, { error: "Scores for that night are closed." });
+  const score = Number(body.score);
+  if (!Number.isInteger(score) || score < 0 || score > 999999999) return reply(400, { error: "Enter your score as a whole number." });
+  const { data: had } = await db.from("deise_game_scores").select("score").eq("night_id", n.id).eq("user_id", m.user_id).maybeSingle();
+  if (had && had.score >= score) return reply(200, { ok: true, kept: had.score, games: await games(m) });
+  await db.from("deise_game_scores").upsert({ night_id: n.id, user_id: m.user_id, user_name: m.user_name, score, updated_at: new Date().toISOString() });
+  return reply(200, { ok: true, games: await games(m) });
+}
+
 // ─── linking the jellyfish TMDb list (admins only, once) ─────────────
 async function tmdbConnect(m: Member) {
   if (!m.is_admin) return reply(403, { error: "Admins only." });
@@ -593,6 +715,9 @@ Deno.serve(async (req) => {
       case "pick": return await pick(m, body);
       case "invite": return await invite(m, body);
       case "notice": return await notice(m, body);
+      case "game-night": return await gameNight(m, body);
+      case "game-going": return await gameGoing(m, body);
+      case "game-score": return await gameScore(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
