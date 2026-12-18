@@ -603,21 +603,38 @@ async function music(m: Member, requests: ReqRow[]) {
   };
 }
 
-const mb = (path: string) => fetch(`https://musicbrainz.org/ws/2${path}`, { headers: { "User-Agent": MB_AGENT, "Accept": "application/json" } });
+// MusicBrainz often answers 503 to the shared Supabase servers (it limits each address
+// to about one request a second), so try twice, and let the member's own browser do the
+// search when it can (it sends the artists it found as `artists`).
+async function mb(path: string) {
+  const go = () => fetch(`https://musicbrainz.org/ws/2${path}`, { headers: { "User-Agent": MB_AGENT, "Accept": "application/json" }, signal: AbortSignal.timeout(8000) });
+  let res = await go().catch(() => null);
+  if (!res?.ok) { await new Promise((r) => setTimeout(r, 1200)); res = await go().catch(() => null); }
+  return res ?? new Response(null, { status: 503 });
+}
+
+type MbArtist = { id: string; name: string; score?: number; disambiguation?: string; country?: string; type?: string };
+const fromBrowser = (v: unknown): MbArtist[] | null => Array.isArray(v)
+  ? v.slice(0, 10).map((a) => a as Record<string, unknown>).filter((a) => MBID.test(String(a?.id ?? "").toLowerCase()) && clean(a?.name, 120))
+    .map((a) => ({ id: String(a.id).toLowerCase(), name: clean(a.name, 120), score: Number(a.score ?? 100), disambiguation: clean(a.disambiguation, 80), country: clean(a.country, 4) || undefined, type: clean(a.type, 20) || undefined }))
+  : null;
 
 async function musicSearch(_m: Member, body: Record<string, unknown>) {
   const q = clean(body.q, 80);
   if (q.length < 2) return reply(200, { results: [] });
-  const res = await mb(`/artist?query=${encodeURIComponent(q)}&limit=10&fmt=json`);
-  if (!res.ok) return reply(502, { error: "Search isn't working right now. Try again in a minute." });
-  const { artists } = await res.json() as { artists?: Array<{ id: string; name: string; score?: number; disambiguation?: string; country?: string; type?: string }> };
+  let artists = fromBrowser(body.artists);
+  if (!artists) {
+    const res = await mb(`/artist?query=${encodeURIComponent(q)}&limit=10&fmt=json`);
+    if (!res.ok) { console.log("music-search: MusicBrainz", res.status); return reply(502, { error: "Search isn't working right now. Try again in a minute." }); }
+    artists = ((await res.json()) as { artists?: MbArtist[] }).artists ?? [];
+  }
   const [idx, open] = await Promise.all([
     musicIndex().catch(() => null),
     db.from("deise_requests").select("mbid").eq("media_type", "artist").in("status", ["asked", "approved"]),
   ]);
   const asked = new Set((open.data ?? []).map((r) => r.mbid));
   return reply(200, {
-    results: (artists ?? []).filter((a) => (a.score ?? 100) >= 50).slice(0, 8).map((a) => ({
+    results: artists.filter((a) => (a.score ?? 100) >= 50).slice(0, 8).map((a) => ({
       mbid: a.id, name: clean(a.name, 120), disambiguation: clean(a.disambiguation, 80) || null,
       country: a.country ?? null, type: a.type ?? null, have: onShelves(idx, a.id, a.name), asked: asked.has(a.id),
     })),
@@ -634,9 +651,12 @@ async function requestArtist(m: Member, body: Record<string, unknown>) {
   const { count } = await db.from("deise_requests").select("id", { count: "exact", head: true }).eq("user_id", m.user_id).gte("created_at", since);
   if ((count ?? 0) >= 5) return reply(429, { error: "That's 5 requests today. Try again tomorrow." });
 
+  // Check the artist with MusicBrainz; if it's too busy, use what the member's search found
   const det = await mb(`/artist/${mbid}?fmt=json`);
-  if (!det.ok) return reply(404, { error: "Couldn't find that artist." });
-  const a = await det.json() as { name?: string; disambiguation?: string; country?: string };
+  const hint = fromBrowser([{ ...(body.hint as Record<string, unknown> ?? {}), id: mbid }])?.[0];
+  if (det.status === 404 || det.status === 400) return reply(404, { error: "Couldn't find that artist." });
+  const a = det.ok ? await det.json() as { name?: string; disambiguation?: string; country?: string } : hint;
+  if (!a) return reply(502, { error: "Search isn't working right now. Try again in a minute." });
   const name = clean(a.name, 200);
   if (!name) return reply(404, { error: "Couldn't find that artist." });
   if (onShelves(await musicIndex().catch(() => null), mbid, name)) return reply(409, { error: "Good news: they're already on the shelves." });
