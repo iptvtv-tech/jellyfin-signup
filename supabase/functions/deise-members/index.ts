@@ -1127,14 +1127,15 @@ async function tmdbFinish(m: Member, body: Record<string, unknown>) {
 // here: we open the stream, read up to the first title block and hang up. Only stream hosts on
 // this list are opened (no open proxy). Results are kept for a short while, so many listeners on
 // one station cost one stream read. Covers come from the free iTunes search; the show and
-// presenter for Onic and talkSPORT stations come from their own web players.
+// presenter for Onic and talkSPORT stations come from Onic's web player.
 const RADIO_HOSTS = [
   /^icecast\.rte\.ie$/, /^playerservices\.streamtheworld\.com$/, /^live-bauerie\.sharp-stream\.com$/,
   /^(stream|edge)\.audioxi\.com$/, /^wg\.cdn\.tibus\.net$/, /^[a-z]+\.(?:[a-z]+\.)?live\.stream\.broadcasting\.news$/,
   /^media-ssl\.musicradio\.com$/, /^icecast\.thisisdax\.com$/, /^listen2?\.centreforceradio\.com$/,
   /^knkx-live-a\.edge\.audiocdn\.com$/, /^radio\.talksport\.com$/,
 ];
-const SHOW_PAGES: Record<string, string> = { onic: "https://onicplayer.ie/play/", talksport: "https://talksport.com/play/" };
+// Onic's player also carries talkSPORT Ireland and the Onic-owned local stations.
+const SHOW_PAGES: Record<string, string> = { onic: "https://onicplayer.ie/play/" };
 const radioCache = new Map<string, { at: number; v: unknown }>();
 const cached = async <T>(key: string, ms: number, make: () => Promise<T>): Promise<T> => {
   const hit = radioCache.get(key);
@@ -1192,6 +1193,7 @@ async function coverArt(artist: string, song: string): Promise<string | null> {
     } catch { return null; }
   });
 }
+const unescapeJson = (t: string) => { try { return JSON.parse(`"${t}"`) as string; } catch { return t; } };
 // The show on air now, from the station's own web player page ("onAirNow" in its page data).
 async function onAir(kind: string, slug: string) {
   const base = SHOW_PAGES[kind];
@@ -1208,7 +1210,7 @@ async function onAir(kind: string, slug: string) {
       const title = get("title"), photo = get("presenter"), ends = get("endTime");
       if (!title) return null;
       return {
-        show: title.replace(/\\u0026/g, "&").replace(/&amp;/g, "&"),
+        show: unescapeJson(title).replace(/&amp;/g, "&"),
         photo: photo && /^https:\/\/[a-z0-9.-]+\//.test(photo) ? photo : null,
         ends: ends && !Number.isNaN(Date.parse(ends)) ? ends : null,
       };
