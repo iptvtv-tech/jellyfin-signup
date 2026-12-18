@@ -20,6 +20,7 @@
 //   { action: "tmdb-finish", token, list_id }          -> admin only: finish linking after approving on TMDb
 //   { action: "music-search", token, q }              -> MusicBrainz artists for the Sounds room's "add music" form
 //   { action: "request", token, media_type: "artist", mbid }  -> asks for an artist (approve puts them on the Lidarr list)
+//   { action: "radio-now", token, url, show? }      -> what a Déise Radio station is playing (song, cover, show)
 //   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
 // GET ?lidarr=<list key>  -> the approved artists as a Lidarr "Custom List" ([{ MusicBrainzId }]). The key is made
 // here the first time an admin opens the members' area and shown only on the Projectionist card.
@@ -1120,6 +1121,113 @@ async function tmdbFinish(m: Member, body: Record<string, unknown>) {
 }
 
 // ─── router ─────────────────────────────────────────────────────────
+// ───────────────────────── Déise Radio: what's playing now ─────────────────────────
+// The radio on the Sounds page plays each station's own web stream. Most stations send the song
+// inside the stream (ICY "StreamTitle"), which browsers aren't allowed to read, so the page asks
+// here: we open the stream, read up to the first title block and hang up. Only stream hosts on
+// this list are opened (no open proxy). Results are kept for a short while, so many listeners on
+// one station cost one stream read. Covers come from the free iTunes search; the show and
+// presenter for Onic and talkSPORT stations come from their own web players.
+const RADIO_HOSTS = [
+  /^icecast\.rte\.ie$/, /^playerservices\.streamtheworld\.com$/, /^live-bauerie\.sharp-stream\.com$/,
+  /^(stream|edge)\.audioxi\.com$/, /^wg\.cdn\.tibus\.net$/, /^[a-z]+\.(?:[a-z]+\.)?live\.stream\.broadcasting\.news$/,
+  /^media-ssl\.musicradio\.com$/, /^icecast\.thisisdax\.com$/, /^listen2?\.centreforceradio\.com$/,
+  /^knkx-live-a\.edge\.audiocdn\.com$/, /^radio\.talksport\.com$/,
+];
+const SHOW_PAGES: Record<string, string> = { onic: "https://onicplayer.ie/play/", talksport: "https://talksport.com/play/" };
+const radioCache = new Map<string, { at: number; v: unknown }>();
+const cached = async <T>(key: string, ms: number, make: () => Promise<T>): Promise<T> => {
+  const hit = radioCache.get(key);
+  if (hit && Date.now() - hit.at < ms) return hit.v as T;
+  const v = await make();
+  radioCache.set(key, { at: Date.now(), v });
+  if (radioCache.size > 400) for (const [k, e] of radioCache) if (Date.now() - e.at > 6 * 3600e3) radioCache.delete(k);
+  return v;
+};
+
+// Reads the first ICY title from a stream: returns "" when the station sends none.
+async function streamTitle(url: string): Promise<string> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const r = await fetch(url, { headers: { "Icy-MetaData": "1", "User-Agent": "DeiseRadio/1.0" }, signal: ctl.signal });
+    const every = Number(r.headers.get("icy-metaint") ?? 0);
+    if (!r.ok || !r.body || !every || every > 256 * 1024) return "";
+    const reader = r.body.getReader();
+    let buf = new Uint8Array(0);
+    while (true) {
+      if (buf.length > every) {
+        const need = every + 1 + buf[every] * 16;
+        if (buf.length >= need) {
+          const raw = new TextDecoder("utf-8").decode(buf.slice(every + 1, need)).replace(/\0+$/, "");
+          return /StreamTitle='(.*?)';/s.exec(raw)?.[1]?.trim() ?? "";
+        }
+      }
+      const { value, done } = await reader.read();
+      if (done) return "";
+      const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
+    }
+  } catch { return ""; }
+  finally { clearTimeout(timer); ctl.abort(); }
+}
+// "Artist - Song" → parts; station jingles, ads and bare station names count as no song.
+function splitTitle(t: string) {
+  const clean = t.replace(/\s+/g, " ").trim();
+  if (!clean || /^(advert|advertisement|commercial|ad break|news|jingle|live|station id)/i.test(clean)) return null;
+  const m = /^(.+?)\s+[-–—]\s+(.+)$/.exec(clean);
+  if (!m) return null;
+  const [artist, song] = [m[1].trim(), m[2].trim()];
+  if (!artist || !song || artist.length > 120 || song.length > 160) return null;
+  return { artist, song };
+}
+async function coverArt(artist: string, song: string): Promise<string | null> {
+  return await cached(`art:${artist}|${song}`.toLowerCase(), 12 * 3600e3, async () => {
+    try {
+      const u = `https://itunes.apple.com/search?${new URLSearchParams({ term: `${artist} ${song}`, entity: "song", limit: "1", country: "IE" })}`;
+      const r = await fetch(u, { signal: AbortSignal.timeout(4000) });
+      if (!r.ok) return null;
+      const hit = (await r.json())?.results?.[0];
+      const art = typeof hit?.artworkUrl100 === "string" ? hit.artworkUrl100.replace(/\/\d+x\d+bb\./, "/600x600bb.") : null;
+      return art && /^https:\/\/[a-z0-9.-]+\.mzstatic\.com\//.test(art) ? art : null;
+    } catch { return null; }
+  });
+}
+// The show on air now, from the station's own web player page ("onAirNow" in its page data).
+async function onAir(kind: string, slug: string) {
+  const base = SHOW_PAGES[kind];
+  if (!base || !/^[a-z0-9-]{2,40}$/.test(slug)) return null;
+  return await cached(`show:${kind}:${slug}`, 5 * 60e3, async () => {
+    try {
+      const r = await fetch(base + slug, { signal: AbortSignal.timeout(5000), headers: { "User-Agent": "Mozilla/5.0 DeiseRadio/1.0" } });
+      if (!r.ok) return null;
+      const html = (await r.text()).replace(/\\"/g, '"');
+      const at = html.indexOf('"onAirNow"');
+      if (at < 0) return null;
+      const seg = html.slice(at, at + 1500);
+      const get = (k: string) => new RegExp(`"${k}":"([^"]{1,200})"`).exec(seg)?.[1] ?? null;
+      const title = get("title"), photo = get("presenter"), ends = get("endTime");
+      if (!title) return null;
+      return {
+        show: title.replace(/\\u0026/g, "&").replace(/&amp;/g, "&"),
+        photo: photo && /^https:\/\/[a-z0-9.-]+\//.test(photo) ? photo : null,
+        ends: ends && !Number.isNaN(Date.parse(ends)) ? ends : null,
+      };
+    } catch { return null; }
+  });
+}
+async function radioNow(body: Record<string, unknown>) {
+  let url: URL;
+  try { url = new URL(String(body.url ?? "")); } catch { return reply(400, { error: "Unknown station." }); }
+  if (url.protocol !== "https:" || !RADIO_HOSTS.some(h => h.test(url.hostname))) return reply(400, { error: "Unknown station." });
+  const key = url.origin + url.pathname;
+  const title = await cached(`icy:${key}`, 15e3, () => streamTitle(key));
+  const parts = splitTitle(title);
+  const art = parts ? await coverArt(parts.artist, parts.song) : null;
+  const [kind, slug] = String(body.show ?? "").split(":");
+  const show = kind && slug ? await onAir(kind, slug) : null;
+  return reply(200, { now: parts ? { artist: parts.artist, song: parts.song, art } : null, text: parts ? null : (title || null), show });
+}
+
 Deno.serve(async (req) => {
   cors = corsFor(req);
   const url = new URL(req.url);
@@ -1161,6 +1269,7 @@ Deno.serve(async (req) => {
       case "arcade-gotw": return await arcadeGotw(m, body);
       case "kids": return await kids(m);
       case "kids-open": return await kidsSwitch(m, body);
+      case "radio-now": return await radioNow(body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
