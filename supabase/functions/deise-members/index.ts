@@ -861,11 +861,16 @@ async function gameScore(m: Member, body: Record<string, unknown>) {
 
 // ─── TC Arcade, live (same database: tables games, scores, game_sessions belong to tcarcade.com) ──
 const ARCADE = "https://tcarcade.com";
-type ArcadeGame = { id: string; title: string; color: string; genres: string[] };
+type ArcadeGame = { id: string; title: string; color: string; genres: string[]; path?: string };
+// Classics (tcarcade.com/classics/<id>/) that can play in the cabinet: they take ?embed=1 and tell the
+// cabinet their score and run ticket at game over, as the arcade games do. Listed after the arcade games.
+const CABINET_CLASSICS: Array<{ id: string; genres: string[] }> = [{ id: "block-drop", genres: ["puzzle", "classic"] }];
 
-// The games that have a page at tcarcade.com/games/<id>/, read from its games list once a day
+// The games that have a page at tcarcade.com/games/<id>/, read from its games list once a day,
+// then the Classics in CABINET_CLASSICS that are on its Classics shelf (path classics/<id>)
+const ARCADE_KEY = "arcade_games_v2";   // v2: with the Classics; a new key so the old day's list isn't used
 async function arcadeGames(): Promise<ArcadeGame[]> {
-  const cached = await getSetting<{ at: number; list: ArcadeGame[] }>("arcade_games");
+  const cached = await getSetting<{ at: number; list: ArcadeGame[] }>(ARCADE_KEY);
   if (cached && Date.now() - cached.at < 86400000 && cached.list.length) return cached.list;
   try {
     const res = await fetch(`${ARCADE}/games/`, { headers: { "User-Agent": "DeiseMembers/1.0" } });
@@ -884,7 +889,16 @@ async function arcadeGames(): Promise<ArcadeGame[]> {
       list.push({ id, title: titles.get(id) ?? id.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()), color, genres });
     }
     if (!list.length) throw new Error("no games found on the games page");
-    await setSetting("arcade_games", { at: Date.now(), list });
+    const shelf = await fetch(`${ARCADE}/classics/`, { headers: { "User-Agent": "DeiseMembers/1.0" } })
+      .then((r) => r.ok ? r.text() : "").catch(() => "");
+    for (const c of CABINET_CLASSICS) {
+      const tag = new RegExp(`<a class="game-card classic-card"[^>]*data-classic="${c.id}"[^>]*>`).exec(shelf)?.[0];
+      if (!tag || seen.has(c.id)) continue;   // not on the shelf (yet): leave it out
+      seen.add(c.id);
+      const color = /--c:(#[0-9a-fA-F]{3,8})/.exec(tag)?.[1] ?? "#d6aa52";
+      list.push({ id: c.id, title: titles.get(c.id) ?? c.id.replace(/-/g, " ").replace(/\b\w/g, (x) => x.toUpperCase()), color, genres: c.genres, path: `classics/${c.id}` });
+    }
+    await setSetting(ARCADE_KEY, { at: Date.now(), list });
     return list;
   } catch (e) {
     if (cached?.list.length) return cached.list;
@@ -1048,7 +1062,7 @@ async function arcadeGotw(m: Member, body: Record<string, unknown>) {
 const KID_RATINGS = new Set(["G", "U", "PG", "IE-G", "IE-PG", "TV-Y", "TV-Y7", "TV-Y7-FV", "TV-G", "TV-PG"]);
 const KIDS_SONGS_COLLECTION = "Kids songs";
 const KID_GAMES = ["neon-snake", "feather-dash", "prism-breaker", "crazy-putt", "snake-escape-puzzle", "neon-beat",
-  "tower-topple", "bubble-blitz", "pinball-blast", "eggspress", "tc-pixel-craft", "lily-hop", "vine-swing", "orbit-hopper"];
+  "tower-topple", "bubble-blitz", "pinball-blast", "eggspress", "tc-pixel-craft", "lily-hop", "vine-swing", "orbit-hopper", "block-drop"];
 const kidOk = (i: JfItem) => KID_RATINGS.has((i.OfficialRating ?? "").trim().toUpperCase());
 
 // A shuffle that stays the same all day (so the room doesn't jump about between visits) and changes tomorrow
@@ -1102,7 +1116,7 @@ async function kids(m: Member) {
       films: shuffled.slice(0, 120).map(tile),
       cartoons: (await dayShuffle(okCartoons, "cartoons")).slice(0, 80).map(tile),
       songs: songs.slice(0, 80).map((a) => ({ id: a.Id, name: a.Name, artist: a.AlbumArtist ?? "", year: a.ProductionYear ?? null })),
-      games: KID_GAMES.map((id) => byId.get(id)).filter(Boolean).map((g) => ({ id: g!.id, title: g!.title, color: g!.color })),
+      games: KID_GAMES.map((id) => byId.get(id)).filter(Boolean).map((g) => ({ id: g!.id, title: g!.title, color: g!.color, path: g!.path })),
       counts: { films: okFilms.length, cartoons: okCartoons.length },
     },
   });
