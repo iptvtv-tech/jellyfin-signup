@@ -21,6 +21,8 @@
 //   { action: "music-search", token, q }              -> MusicBrainz artists for the Sounds room's "add music" form
 //   { action: "request", token, media_type: "artist", mbid }  -> asks for an artist (approve puts them on the Lidarr list)
 //   { action: "radio-now", token, url, show? }      -> what a Déise Radio station is playing (song, cover, show)
+//   { action: "party-days", token, days: [{ date: "MM-DD", name? }] }  -> admin only: the days the DJ corner
+//                                                      throws a balloon party (home returns them as partyDays)
 //   { action: "decide-info", id, key } / { action: "decide", id, key, choice }  -> the owner's emailed approve / decline
 // GET ?lidarr=<list key>  -> the approved artists as a Lidarr "Custom List" ([{ MusicBrainzId }]). The key is made
 // here the first time an admin opens the members' area and shown only on the Projectionist card.
@@ -361,6 +363,7 @@ async function home(m: Member) {
     games: await games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
     tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
     kids: { open: await kidsOpen().catch(() => false), kid: m.is_kid },
+    partyDays: (await getSetting<PartyDay[]>("party_days").catch(() => null)) ?? [],
     music: await music(m, requests).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
   });
 }
@@ -1085,6 +1088,24 @@ async function kids(m: Member) {
   });
 }
 
+// ─── party days: the owner picks the days the Sounds room's DJ corner throws a balloon party ─────
+type PartyDay = { date: string; name: string };
+async function partyDays(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Only admins can set party days." });
+  const raw = Array.isArray(body.days) ? body.days.slice(0, 60) : [];
+  const days: PartyDay[] = [];
+  for (const d of raw) {
+    const date = String((d as Record<string, unknown>)?.date ?? "");
+    const mm = Number(date.slice(0, 2)), dd = Number(date.slice(3, 5));
+    if (!/^\d\d-\d\d$/.test(date) || mm < 1 || mm > 12 || dd < 1 || dd > 31) continue;
+    const name = String((d as Record<string, unknown>)?.name ?? "").replace(/\s+/g, " ").trim().slice(0, 40);
+    if (!days.some((x) => x.date === date)) days.push({ date, name });
+  }
+  days.sort((a, b) => a.date.localeCompare(b.date));
+  await setSetting("party_days", days);
+  return reply(200, { partyDays: days });
+}
+
 async function kidsSwitch(m: Member, body: Record<string, unknown>) {
   if (!m.is_admin) return reply(403, { error: "Only admins can open or close the Kids room." });
   await setSetting("kids_open", body.open === true);
@@ -1271,6 +1292,7 @@ Deno.serve(async (req) => {
       case "arcade-gotw": return await arcadeGotw(m, body);
       case "kids": return await kids(m);
       case "kids-open": return await kidsSwitch(m, body);
+      case "party-days": return await partyDays(m, body);
       case "radio-now": return await radioNow(body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
