@@ -584,14 +584,22 @@ async function lidarrListKey() {
   return k;
 }
 
+// The key the server's music scan (music_facts.py --set-key) uses to send its measurements
+async function factsKey() {
+  let k = await getSetting<string>("music_facts_key");
+  if (!k) { k = randomToken(); await setSetting("music_facts_key", k); }
+  return k;
+}
+
 async function music(m: Member, requests: ReqRow[]) {
   const lib = await musicLibraryId();
   if (!lib) return null;
-  const [recentRes, record, open, listKey] = await Promise.all([
+  const [recentRes, record, open, listKey, scanKey] = await Promise.all([
     jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`),
     recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }),
     getSetting<boolean>("music_requests_open"),
     m.is_admin ? lidarrListKey() : Promise.resolve(null),
+    m.is_admin ? factsKey() : Promise.resolve(null),
   ]);
   const recent = recentRes.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
   return {
@@ -600,6 +608,8 @@ async function music(m: Member, requests: ReqRow[]) {
     requests: requests.filter((r) => r.media_type === "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 30).map(boardRow(m)),
     // Admins only: the address to paste into Lidarr → Settings → Import Lists → Custom List
     lidarrList: listKey ? `${env("SUPABASE_URL")}/functions/v1/deise-members?lidarr=${listKey}` : undefined,
+    // Admins only: pasted into `music_facts.py --set-key` on the server
+    factsKey: scanKey ?? undefined,
   };
 }
 
@@ -688,6 +698,53 @@ async function lidarrList(given: string) {
   const { data } = await db.from("deise_requests").select("mbid").eq("media_type", "artist").in("status", ["approved", "ready"]);
   const list = [...new Set((data ?? []).map((r) => r.mbid).filter(Boolean))].map((id) => ({ MusicBrainzId: id }));
   return new Response(JSON.stringify(list), { status: 200, headers: { ...cors, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+}
+
+// ─── music facts (BPM, beats, loudness, key) from the server's scan ──
+const num = (v: unknown, lo: number, hi: number) => {
+  const n = typeof v === "number" ? v : NaN;
+  return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
+};
+
+// music_facts.py --upload --go: rows of [k, len, bpm, bpmc, beat, bar, lufs, in, out, end, key, keyc, energy]
+async function factsUpload(body: Record<string, unknown>) {
+  const given = String(body.key ?? "");
+  const key = await getSetting<string>("music_facts_key");
+  if (!key || !/^[a-f0-9]{64}$/.test(given) || await sha256(given) !== await sha256(key)) return reply(403, { error: "Wrong key." });
+  const rows = Array.isArray(body.rows) ? body.rows.slice(0, 500) : [];
+  const out = new Map<string, Record<string, unknown>>();
+  for (const r of rows) {
+    if (!Array.isArray(r) || r.length < 13) continue;
+    const k = String(r[0] ?? "");
+    const len = num(r[1], 1, 7200), bpm = num(r[2], 40, 250);
+    if (!/^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k) || len === null || bpm === null) continue;
+    const mkey = typeof r[10] === "string" && /^(1[0-2]|[1-9])[AB]$/.test(r[10]) ? r[10] : null;
+    const en = num(r[12], 0, 100);
+    const row = {
+      k, len: Math.round(len), bpm, bpm_conf: num(r[3], 0, 1), beat: num(r[4], 0, 7200), bar: num(r[5], 0, 7200),
+      lufs: num(r[6], -70, 5), lead_in: num(r[7], 0, 7200), outro: num(r[8], 0, 7200), ends: num(r[9], 0, 7200),
+      mkey, key_conf: num(r[11], 0, 1), energy: en === null ? null : Math.round(en), updated_at: new Date().toISOString(),
+    };
+    out.set(`${k}|${row.len}`, row);
+  }
+  if (out.size) {
+    const { error } = await db.from("deise_music_facts").upsert([...out.values()], { onConflict: "k,len" });
+    if (error) throw new Error(error.message);
+  }
+  return reply(200, { ok: true, saved: out.size });
+}
+
+// The jukebox asks for the songs it is about to play or choose from (by songKey)
+async function musicFacts(body: Record<string, unknown>) {
+  const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => /^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)))].slice(0, 400);
+  const facts: unknown[] = [];
+  for (let i = 0; i < keys.length; i += 80) {
+    const { data, error } = await db.from("deise_music_facts")
+      .select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy").in("k", keys.slice(i, i + 80));
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) facts.push(r);
+  }
+  return reply(200, { facts });
 }
 
 // ─── house picks and invites ────────────────────────────────────────
@@ -1307,6 +1364,7 @@ Deno.serve(async (req) => {
     if (body.action === "logout") return await logout(body);
     if (body.action === "decide-info") return await decideInfo(body);
     if (body.action === "decide") return await decideAct(body);
+    if (body.action === "facts-upload") return await factsUpload(body);
     const m = await member(body.token);
     if (!m) return signedOut();
     switch (body.action) {
@@ -1328,6 +1386,7 @@ Deno.serve(async (req) => {
       case "kids-open": return await kidsSwitch(m, body);
       case "party-days": return await partyDays(m, body);
       case "radio-now": return await radioNow(body);
+      case "music-facts": return await musicFacts(body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
