@@ -731,7 +731,9 @@ async function factsUpload(body: Record<string, unknown>) {
     const row = {
       k, len: Math.round(len), bpm, bpm_conf: num(r[3], 0, 1), beat: num(r[4], 0, 7200), bar: num(r[5], 0, 7200),
       lufs: num(r[6], -70, 5), lead_in: num(r[7], 0, 7200), outro: num(r[8], 0, 7200), ends: num(r[9], 0, 7200),
-      mkey, key_conf: num(r[11], 0, 1), energy: en === null ? null : Math.round(en), updated_at: new Date().toISOString(),
+      mkey, key_conf: num(r[11], 0, 1), energy: en === null ? null : Math.round(en),
+      wave: typeof r[13] === "string" && /^[0-9a-z]{20,800}$/.test(r[13]) ? r[13] : null,
+      updated_at: new Date().toISOString(),
     };
     out.set(`${k}|${row.len}`, row);
   }
@@ -739,10 +741,21 @@ async function factsUpload(body: Record<string, unknown>) {
     const { error } = await db.from("deise_music_facts").upsert([...out.values()], { onConflict: "k,len" });
     if (error) throw new Error(error.message);
   }
-  return reply(200, { ok: true, saved: out.size });
+  return reply(200, { ok: true, saved: out.size, waves: [...out.values()].filter((r) => r.wave).length });
 }
 
 // The jukebox asks for the songs it is about to play or choose from (by songKey)
+// One song's loudness sketch, for the DJ decks' track picture (kept out of music-facts: it's 400 characters a song)
+async function musicWave(body: Record<string, unknown>) {
+  const k = String(body.k ?? ""), len = num(body.len, 1, 7200);
+  if (!/^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)) return reply(400, { error: "Which song?" });
+  const { data, error } = await db.from("deise_music_facts").select("len,wave").eq("k", k).not("wave", "is", null);
+  if (error) throw new Error(error.message);
+  const rows = data ?? [];
+  const best = rows.filter((r) => len === null || Math.abs(r.len - len) <= 3)
+    .sort((a, b) => Math.abs(a.len - (len ?? a.len)) - Math.abs(b.len - (len ?? b.len)))[0];
+  return reply(200, { wave: best?.wave ?? null });
+}
 async function musicFacts(body: Record<string, unknown>) {
   const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => /^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)))].slice(0, 400);
   const facts: unknown[] = [];
@@ -1395,6 +1408,7 @@ Deno.serve(async (req) => {
       case "party-days": return await partyDays(m, body);
       case "radio-now": return await radioNow(body);
       case "music-facts": return await musicFacts(body);
+      case "music-wave": return await musicWave(body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
