@@ -176,6 +176,14 @@ async function login(body: Record<string, unknown>, ipHash: string) {
     body: JSON.stringify({ Username: username, Pw: password }),
   });
   if (!res.ok) {
+    const why = await res.text().catch(() => "");
+    // Jellyfin answers 401 for a wrong password. Anything else (e.g. "maximum number of sessions") is not a wrong try.
+    if (/maximum number of sessions/i.test(why)) {
+      return reply(409, { error: "Your password is right, but your account is already signed in on as many devices as it's allowed. Sign out of Picture House on a device you're not using (or ask William to free one), then try again." });
+    }
+    if (res.status !== 401) {
+      return reply(502, { error: "The Picture House server didn't answer properly. Please try again in a minute." });
+    }
     await db.from("jellyfin_attempts").insert({ action: "bad-login", ip_hash: ipHash });
     return reply(401, { error: "That username or password isn't right. Careful: 3 wrong tries locks your Picture House account." });
   }
