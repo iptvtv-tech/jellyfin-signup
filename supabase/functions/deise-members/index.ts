@@ -741,7 +741,7 @@ async function factsUpload(body: Record<string, unknown>) {
     const { error } = await db.from("deise_music_facts").upsert([...out.values()], { onConflict: "k,len" });
     if (error) throw new Error(error.message);
   }
-  return reply(200, { ok: true, saved: out.size });
+  return reply(200, { ok: true, saved: out.size, waves: [...out.values()].filter((r) => r.wave).length });
 }
 
 // The jukebox asks for the songs it is about to play or choose from (by songKey)
