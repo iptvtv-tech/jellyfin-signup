@@ -149,6 +149,36 @@ async function getSetting<T>(key: string): Promise<T | null> {
 const setSetting = (key: string, value: unknown) =>
   db.from("deise_settings").upsert({ key, value, updated_at: new Date().toISOString() });
 
+// Keeps a finished answer that takes several slow Picture House calls to work out (film of the
+// week, record of the week) for a few minutes: in this copy of the function, and in deise_settings
+// for the next copy. A change in Jellyfin (e.g. a new "Film of the week") shows within that time.
+const remembered = new Map<string, { at: number; v: unknown }>();
+async function remember<T>(key: string, ms: number, make: () => Promise<T>): Promise<T> {
+  const mem = remembered.get(key);
+  if (mem && Date.now() - mem.at < ms) return mem.v as T;
+  const saved = await getSetting<{ at: number; v: T }>(key).catch(() => null);
+  if (saved && typeof saved.at === "number" && Date.now() - saved.at < ms) {
+    remembered.set(key, saved);
+    return saved.v;
+  }
+  const v = await make();
+  const entry = { at: Date.now(), v };
+  remembered.set(key, entry);
+  await setSetting(key, entry);
+  return v;
+}
+
+// The big lists (library index, artists on the shelves) are read from deise_settings on many
+// calls; keep a copy in this copy of the function for a minute so each call doesn't download them again.
+const bigCache = new Map<string, { at: number; v: unknown }>();
+async function getBigSetting<T>(key: string): Promise<T | null> {
+  const hit = bigCache.get(key);
+  if (hit && Date.now() - hit.at < 60e3) return hit.v as T;
+  const v = await getSetting<T>(key);
+  if (v != null) bigCache.set(key, { at: Date.now(), v });
+  return v;
+}
+
 // ─── sessions ───────────────────────────────────────────────────────
 type Member = { user_id: string; user_name: string; is_admin: boolean; is_kid: boolean };
 
@@ -227,7 +257,7 @@ const card = (i: JfItem) => ({
 
 // tmdb id -> Jellyfin item, for films and series in the library (cached for 6 hours)
 async function libraryIndex(): Promise<Record<string, { id: string; name: string }>> {
-  const cached = await getSetting<{ at: number; map: Record<string, { id: string; name: string }> }>("library_index");
+  const cached = await getBigSetting<{ at: number; map: Record<string, { id: string; name: string }> }>("library_index");
   if (cached && Date.now() - cached.at < 6 * 3600000) return cached.map;
   const res = await jf("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableImages=false&EnableUserData=false");
   if (!res.ok) throw new Error(`library ${res.status}`);
@@ -238,6 +268,7 @@ async function libraryIndex(): Promise<Record<string, { id: string; name: string
     if (t) map[`${i.Type === "Series" ? "tv" : "movie"}:${t}`] = { id: i.Id, name: i.Name };
   }
   await setSetting("library_index", { at: Date.now(), map });
+  bigCache.delete("library_index");
   return map;
 }
 
@@ -258,7 +289,8 @@ async function itemDetails(id: string): Promise<JfItem | null> {
 
 // 1) anything in the "Film of the week" collection, 2) this week's most popular film on TMDb that's in
 // the library, 3) the newest film added. Worked out once a week, except the collection, checked each time.
-async function featured() {
+const featured = () => remember("featured_now", 10 * 60e3, featuredNow);
+async function featuredNow() {
   let pick: string | null = null, why = "";
   const box = await jf(`/Items?Recursive=true&IncludeItemTypes=BoxSet&SearchTerm=${encodeURIComponent(FEATURED_COLLECTION)}`);
   if (box.ok) {
@@ -303,6 +335,16 @@ async function featured() {
 }
 
 async function home(m: Member) {
+  const started = Date.now();
+  // Everything that doesn't need the film data starts straight away, side by side with it,
+  // so the page waits for the slowest piece instead of the sum of all of them.
+  const extras = Promise.all([
+    games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
+    m.is_admin ? getSetting("tmdb_list_token").then((t) => !!t) : Promise.resolve(undefined),
+    kidsOpen().catch(() => false),
+    getSetting<PartyDay[]>("party_days").catch(() => null),
+    music(m).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
+  ]);
   const [feat, latestRes, notices, reqs, picks] = await Promise.all([
     featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
     jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
@@ -359,6 +401,8 @@ async function home(m: Member) {
     shownPicks = shownPicks.filter((p) => allowed.has(p.id));
   }
 
+  const [gamesData, tmdbLinked, kidsIsOpen, partyDays, mus] = await extras;
+  console.log(`home ${m.user_name}: ${Date.now() - started} ms`);
   return reply(200, {
     name: m.user_name,
     admin: m.is_admin,
@@ -368,11 +412,14 @@ async function home(m: Member) {
     notices: (notices.data ?? []).filter((n) => !n.show_until || n.show_until >= today).map((n) => ({ id: n.id, body: n.body, date: n.created_at, until: n.show_until })),
     requests: requests.filter((r) => r.media_type !== "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 40).map(boardRow(m)),
     picks: shownPicks.slice(0, 12),
-    games: await games(m).catch(async (e) => { await logError("games", m.user_name, String(e)); return null; }),
-    tmdbLinked: m.is_admin ? !!(await getSetting("tmdb_list_token")) : undefined,
-    kids: { open: await kidsOpen().catch(() => false), kid: m.is_kid },
-    partyDays: (await getSetting<PartyDay[]>("party_days").catch(() => null)) ?? [],
-    music: await music(m, requests).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
+    games: gamesData,
+    tmdbLinked,
+    kids: { open: kidsIsOpen, kid: m.is_kid },
+    partyDays: partyDays ?? [],
+    music: mus && {
+      ...mus,
+      requests: requests.filter((r) => r.media_type === "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 30).map(boardRow(m)),
+    },
   });
 }
 
@@ -532,7 +579,7 @@ async function musicLibraryId(): Promise<string | null> {
 
 // MusicBrainz ids and lower-case names of the album artists on the shelves (cached for 6 hours)
 async function musicIndex(): Promise<{ mbids: string[]; names: string[] }> {
-  const cached = await getSetting<{ at: number; mbids: string[]; names: string[] }>("music_index");
+  const cached = await getBigSetting<{ at: number; mbids: string[]; names: string[] }>("music_index");
   if (cached && Date.now() - cached.at < 6 * 3600000) return cached;
   const lib = await musicLibraryId();
   const res = await jf(`/Artists/AlbumArtists?Fields=ProviderIds&EnableImages=false&EnableUserData=false${lib ? `&ParentId=${lib}` : ""}`);
@@ -545,6 +592,7 @@ async function musicIndex(): Promise<{ mbids: string[]; names: string[] }> {
     out.names.push(i.Name.toLowerCase());
   }
   await setSetting("music_index", out);
+  bigCache.delete("music_index");
   return out;
 }
 const onShelves = (idx: { mbids: string[]; names: string[] } | null, mbid: string, name: string) =>
@@ -553,7 +601,8 @@ const onShelves = (idx: { mbids: string[]; names: string[] } | null, mbid: strin
 const album = (i: JfItem) => ({ id: i.Id, name: i.Name, artist: i.AlbumArtist ?? null, year: i.ProductionYear ?? null });
 
 // 1) an album in the "Record of the week" collection, 2) otherwise one album from the shelves, the same all week
-async function recordOfWeek(lib: string) {
+const recordOfWeek = (lib: string) => remember(`record_now:${lib}`, 10 * 60e3, () => recordNow(lib));
+async function recordNow(lib: string) {
   let pick: string | null = null, why = "This week's pick from the shelves";
   const box = await jf(`/Items?Recursive=true&IncludeItemTypes=BoxSet&SearchTerm=${encodeURIComponent(RECORD_COLLECTION)}`);
   if (box.ok) {
@@ -599,7 +648,7 @@ async function factsKey() {
   return k;
 }
 
-async function music(m: Member, requests: ReqRow[]) {
+async function music(m: Member) {
   const lib = await musicLibraryId();
   if (!lib) return null;
   const [recentRes, record, open, listKey, scanKey] = await Promise.all([
@@ -613,7 +662,6 @@ async function music(m: Member, requests: ReqRow[]) {
   return {
     library: lib, record, recent,
     requestsOpen: open !== false,
-    requests: requests.filter((r) => r.media_type === "artist" && (!m.is_kid || r.user_id === m.user_id)).slice(0, 30).map(boardRow(m)),
     // Admins only: the address to paste into Lidarr → Settings → Import Lists → Custom List
     lidarrList: listKey ? `${env("SUPABASE_URL")}/functions/v1/deise-members?lidarr=${listKey}` : undefined,
     // Admins only: pasted into `music_facts.py --set-key` on the server
