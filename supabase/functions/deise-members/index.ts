@@ -714,7 +714,31 @@ const num = (v: unknown, lo: number, hi: number) => {
   return Number.isFinite(n) && n >= lo && n <= hi ? n : null;
 };
 
-// music_facts.py --upload --go: rows of [k, len, bpm, bpmc, beat, bar, lufs, in, out, end, key, keyc, energy]
+// v7 scan extras: e = energy 1-10, s = steady beat, w = wander ms, kf = key detector, a/t/g = artist, title
+// and genre as tagged, sec = sections in bars from the first downbeat {n, i, o, d[], b[]}
+const int = (v: unknown, lo: number, hi: number) => { const n = num(v, lo, hi); return n === null ? null : Math.round(n); };
+const txt = (v: unknown, max: number) => typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null;
+function cleanExtra(v: unknown): Record<string, unknown> | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const x = v as Record<string, unknown>, out: Record<string, unknown> = {};
+  const e = int(x.e, 1, 10); if (e !== null) out.e = e;
+  if (typeof x.s === "boolean") out.s = x.s;
+  const w = num(x.w, 0, 5000); if (w !== null) out.w = Math.round(w * 10) / 10;
+  if (x.kf === "ess" || x.kf === "np") out.kf = x.kf;
+  for (const [f, max] of [["a", 160], ["t", 200], ["g", 120]] as const) { const t = txt(x[f], max); if (t) out[f] = t; }
+  const sc = x.sec as Record<string, unknown> | undefined;
+  if (sc && typeof sc === "object" && !Array.isArray(sc)) {
+    const sec: Record<string, unknown> = {};
+    for (const f of ["n", "i", "o"]) { const n = int(sc[f], 0, 4000); if (n !== null) sec[f] = n; }
+    for (const f of ["d", "b"]) {
+      if (Array.isArray(sc[f])) sec[f] = (sc[f] as unknown[]).map((n) => int(n, 0, 4000)).filter((n) => n !== null).slice(0, 40);
+    }
+    if (Object.keys(sec).length) out.sec = sec;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+// music_facts.py --upload --go: rows of [k, len, bpm, bpmc, beat, bar, lufs, in, out, end, key, keyc, energy, wave, extra]
 async function factsUpload(body: Record<string, unknown>) {
   const given = String(body.key ?? "");
   const key = await getSetting<string>("music_facts_key");
@@ -733,6 +757,7 @@ async function factsUpload(body: Record<string, unknown>) {
       lufs: num(r[6], -70, 5), lead_in: num(r[7], 0, 7200), outro: num(r[8], 0, 7200), ends: num(r[9], 0, 7200),
       mkey, key_conf: num(r[11], 0, 1), energy: en === null ? null : Math.round(en),
       wave: typeof r[13] === "string" && /^[0-9a-z]{20,800}$/.test(r[13]) ? r[13] : null,
+      extra: cleanExtra(r[14]),
       updated_at: new Date().toISOString(),
     };
     out.set(`${k}|${row.len}`, row);
@@ -741,7 +766,8 @@ async function factsUpload(body: Record<string, unknown>) {
     const { error } = await db.from("deise_music_facts").upsert([...out.values()], { onConflict: "k,len" });
     if (error) throw new Error(error.message);
   }
-  return reply(200, { ok: true, saved: out.size, waves: [...out.values()].filter((r) => r.wave).length });
+  return reply(200, { ok: true, saved: out.size, waves: [...out.values()].filter((r) => r.wave).length,
+    extras: [...out.values()].filter((r) => r.extra).length });
 }
 
 // The jukebox asks for the songs it is about to play or choose from (by songKey)
@@ -757,15 +783,156 @@ async function musicWave(body: Record<string, unknown>) {
   return reply(200, { wave: best?.wave ?? null });
 }
 async function musicFacts(body: Record<string, unknown>) {
-  const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => /^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)))].slice(0, 400);
-  const facts: unknown[] = [];
+  const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => KEY_RE.test(k)))].slice(0, 400);
+  const facts: unknown[] = [], fixes: unknown[] = [];
   for (let i = 0; i < keys.length; i += 80) {
-    const { data, error } = await db.from("deise_music_facts")
-      .select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy").in("k", keys.slice(i, i + 80));
-    if (error) throw new Error(error.message);
-    for (const r of data ?? []) facts.push(r);
+    const part = keys.slice(i, i + 80);
+    const [f, x] = await Promise.all([
+      db.from("deise_music_facts").select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy,extra").in("k", part),
+      db.from("deise_music_fix").select(FIX_COLS).in("k", part),
+    ]);
+    if (f.error) throw new Error(f.error.message);
+    for (const r of f.data ?? []) {
+      // the jukebox only needs these from the extras (names and genre stay on the server)
+      const e = (r.extra ?? {}) as Record<string, unknown>;
+      facts.push({ ...r, extra: undefined, e10: e.e ?? null, steady: e.s ?? null, sec: e.sec ?? null, kf: e.kf ?? null });
+    }
+    if (!x.error) for (const r of x.data ?? []) fixes.push(r);
   }
-  return reply(200, { facts });
+  return reply(200, { facts, fixes });
+}
+
+// ─── Auto DJ styles and the Track Check page (hand fixes) ──────────
+const KEY_RE = /^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/;
+const FIX_COLS = "k,bpm,bar,mkey,energy,style,style2,cue_in,cue_out,steady,checked,skip";
+// Starter styles (the owner edits them on the Track Check page). near = styles it blends into directly,
+// half = shares a half/double-time pulse with the other half styles, bpm = usual range, e = typical energy 1-10,
+// g = words in a song's genre tag that suggest this style (used until a style is set by hand)
+const DEFAULT_STYLES = [
+  { id: "house", name: "House", near: ["french-house", "disco", "tech-house", "funk", "garage"], bpm: [118, 128], e: 6, g: "house|deep house|vocal house|acid house|progressive house|garage house|hip house" },
+  { id: "french-house", name: "French house", near: ["house", "disco", "funk", "electronica"], bpm: [110, 128], e: 6, g: "french house|filter house|french touch" },
+  { id: "disco", name: "Disco", near: ["house", "french-house", "funk", "soul", "pop"], bpm: [110, 130], e: 6, g: "disco|nu-disco|nu disco|hi-nrg|italo" },
+  { id: "funk", name: "Funk", near: ["disco", "soul", "house", "hip-hop"], bpm: [95, 120], e: 6, g: "funk|boogie|p-funk" },
+  { id: "soul", name: "Soul and R&B", near: ["funk", "disco", "hip-hop", "pop"], bpm: [70, 110], e: 4, g: "soul|r&b|rnb|rhythm and blues|motown|neo soul|neo-soul" },
+  { id: "tech-house", name: "Tech house", near: ["house", "techno"], bpm: [122, 130], e: 7, g: "tech house|tech-house|minimal" },
+  { id: "techno", name: "Techno", near: ["tech-house", "trance"], bpm: [125, 140], e: 8, g: "techno|industrial techno|detroit" },
+  { id: "trance", name: "Trance", near: ["techno", "dance"], bpm: [128, 140], e: 8, g: "trance|psytrance|goa|hard trance" },
+  { id: "garage", name: "UK garage", near: ["house", "dnb", "hip-hop"], bpm: [128, 140], e: 7, g: "uk garage|2-step|2 step|speed garage|grime" },
+  { id: "dnb", name: "Drum and bass", near: ["breaks", "garage"], half: true, bpm: [160, 178], e: 8, g: "drum and bass|drum & bass|drum n bass|dnb|jungle|liquid funk" },
+  { id: "breaks", name: "Breaks and big beat", near: ["electronica", "dnb", "hip-hop", "dance"], bpm: [120, 140], e: 7, g: "big beat|breakbeat|breaks|nu skool" },
+  { id: "dance", name: "Dance", near: ["house", "pop", "trance", "breaks"], bpm: [118, 140], e: 7, g: "dance|eurodance|euro dance|edm|electro house|rave|hardcore" },
+  { id: "electronica", name: "Electronica", near: ["breaks", "french-house", "chill", "dance"], bpm: [90, 130], e: 5, g: "electronica|electronic|idm|synthpop|synth-pop|electropop|new wave|electro" },
+  { id: "hip-hop", name: "Hip-hop", near: ["funk", "soul", "garage", "breaks"], half: true, bpm: [80, 100], e: 6, g: "hip hop|hip-hop|rap|trap|gangsta|g-funk" },
+  { id: "dubstep", name: "Dubstep and bass", near: ["dnb", "garage"], half: true, bpm: [135, 145], e: 8, g: "dubstep|bass music|grime" },
+  { id: "pop", name: "Pop", near: ["dance", "disco", "rock", "soul"], bpm: [90, 130], e: 5, g: "pop|dance-pop|teen pop|europop" },
+  { id: "rock", name: "Rock", near: ["indie", "pop"], bpm: [90, 160], e: 7, g: "rock|metal|punk|grunge|hard rock|classic rock" },
+  { id: "indie", name: "Indie and alternative", near: ["rock", "electronica", "pop"], bpm: [90, 150], e: 6, g: "indie|alternative|britpop|shoegaze|post-punk" },
+  { id: "reggae", name: "Reggae and dub", near: ["hip-hop", "chill"], half: true, bpm: [60, 90], e: 4, g: "reggae|dub|ska|dancehall|roots" },
+  { id: "chill", name: "Chill", near: ["electronica", "reggae", "soul"], bpm: [70, 110], e: 3, g: "chill|ambient|downtempo|lounge|trip hop|trip-hop|chillout" },
+  { id: "folk", name: "Folk, country and trad", near: ["rock", "pop"], bpm: [70, 140], e: 4, g: "folk|country|irish|celtic|traditional|bluegrass|americana|singer-songwriter" },
+  { id: "jazz", name: "Jazz and blues", near: ["soul", "funk", "chill"], bpm: [60, 140], e: 4, g: "jazz|blues|swing|bebop" },
+  { id: "classical", name: "Classical and film", near: ["chill"], bpm: [50, 140], e: 2, g: "classical|soundtrack|score|orchestral|opera|film" },
+];
+
+async function musicStyles() {
+  const styles = await getSetting<unknown[]>("music_styles");
+  const untagged = await getSetting<string>("music_untagged");
+  return reply(200, { styles: Array.isArray(styles) && styles.length ? styles : DEFAULT_STYLES, untagged: untagged ?? "guess" });
+}
+
+// Track Check: every measured song in pages of 4000, compact: [k, len, bpm, bpm_conf, bar, mkey, key_conf, e10, steady, wander, artist, title, genre, sections?]
+async function trackAll(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  const page = int(body.page, 0, 100) ?? 0, size = 4000;
+  const rows: unknown[] = [];
+  // PostgREST hands out at most 1000 rows a call
+  for (let off = page * size; off < (page + 1) * size; off += 1000) {
+    const { data, error } = await db.from("deise_music_facts").select("k,len,bpm,bpm_conf,bar,mkey,key_conf,extra")
+      .order("k").order("len").range(off, off + 999);
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) {
+      const e = (r.extra ?? {}) as Record<string, unknown>;
+      rows.push([r.k, r.len, r.bpm, r.bpm_conf, r.bar, r.mkey, r.key_conf, e.e ?? null, e.s ?? null, e.w ?? null, e.a ?? null, e.t ?? null, e.g ?? null, e.sec ? 1 : 0, e.kf ?? null]);
+    }
+    if ((data ?? []).length < 1000) {
+      const fixes = page === 0 ? await allFixes() : undefined;
+      return reply(200, { rows, more: false, fixes });
+    }
+  }
+  return reply(200, { rows, more: true, fixes: page === 0 ? await allFixes() : undefined });
+}
+async function allFixes() {
+  const out: unknown[] = [];
+  for (let off = 0; ; off += 1000) {
+    const { data, error } = await db.from("deise_music_fix").select(FIX_COLS + ",note,updated_at").order("k").range(off, off + 999);
+    if (error) throw new Error(error.message);
+    out.push(...(data ?? []));
+    if ((data ?? []).length < 1000) return out;
+  }
+}
+
+function cleanFix(f: Record<string, unknown>) {
+  const out: Record<string, unknown> = {};
+  if ("bpm" in f) out.bpm = num(f.bpm, 40, 250);
+  if ("bar" in f) out.bar = num(f.bar, 0, 7200);
+  if ("mkey" in f) out.mkey = typeof f.mkey === "string" && /^((1[0-2]|[1-9])[AB]|\?)$/.test(f.mkey) ? f.mkey : null;
+  if ("energy" in f) out.energy = int(f.energy, 1, 10);
+  for (const c of ["style", "style2"]) if (c in f) out[c] = typeof f[c] === "string" && /^[a-z0-9-]{1,40}$/.test(f[c] as string) ? f[c] : null;
+  for (const c of ["cue_in", "cue_out"]) if (c in f) out[c] = int(f[c], 0, 4000);
+  if ("steady" in f) out.steady = typeof f.steady === "boolean" ? f.steady : null;
+  for (const c of ["checked", "skip"]) if (c in f) out[c] = f[c] === true;
+  if ("note" in f) out.note = txt(f.note, 300);
+  return out;
+}
+async function trackFix(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  const keys = (Array.isArray(body.keys) ? body.keys : [body.k]).map(String).filter((k) => KEY_RE.test(k)).slice(0, 3000);
+  if (!keys.length) return reply(400, { error: "Which song?" });
+  if (body.clear === true) {
+    const { error } = await db.from("deise_music_fix").delete().in("k", keys);
+    if (error) throw new Error(error.message);
+    return reply(200, { ok: true, cleared: keys.length });
+  }
+  const fix = cleanFix((body.fix ?? {}) as Record<string, unknown>);
+  if (!Object.keys(fix).length) return reply(400, { error: "Nothing to save." });
+  const stamp = { updated_by: m.user_name, updated_at: new Date().toISOString() };
+  // only the fields given change: read the songs' current fixes and merge
+  const { data: cur, error: e1 } = await db.from("deise_music_fix").select("*").in("k", keys);
+  if (e1) throw new Error(e1.message);
+  const have = new Map((cur ?? []).map((r) => [r.k, r]));
+  const rows = keys.map((k) => ({ ...(have.get(k) ?? { k, checked: false, skip: false }), ...fix, ...stamp }));
+  for (let i = 0; i < rows.length; i += 500) {
+    const { error } = await db.from("deise_music_fix").upsert(rows.slice(i, i + 500), { onConflict: "k" });
+    if (error) throw new Error(error.message);
+  }
+  return reply(200, { ok: true, saved: rows.length, fix: keys.length === 1 ? rows[0] : undefined });
+}
+
+async function stylesSave(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (body.reset === true) {
+    await db.from("deise_settings").delete().eq("key", "music_styles");
+    return await musicStyles();
+  }
+  const list = Array.isArray(body.styles) ? body.styles.slice(0, 60) : [];
+  const ids = new Set<string>();
+  const styles = [];
+  for (const raw of list) {
+    const s = (raw ?? {}) as Record<string, unknown>;
+    const id = typeof s.id === "string" && /^[a-z0-9-]{1,40}$/.test(s.id) ? s.id : null;
+    const name = txt(s.name, 40);
+    if (!id || !name || ids.has(id)) continue;
+    ids.add(id);
+    const bpm = Array.isArray(s.bpm) ? [num(s.bpm[0], 40, 250) ?? 60, num(s.bpm[1], 40, 250) ?? 180] : [60, 180];
+    styles.push({ id, name, near: (Array.isArray(s.near) ? s.near : []).map(String).filter((n) => /^[a-z0-9-]{1,40}$/.test(n)).slice(0, 12),
+      half: s.half === true, bpm, e: int(s.e, 1, 10) ?? 5, g: txt(s.g, 400) ?? "" });
+  }
+  for (const s of styles) s.near = s.near.filter((n: string) => ids.has(n) && n !== s.id);
+  if (!styles.length) return reply(400, { error: "Keep at least one style." });
+  const { error } = await setSetting("music_styles", styles);
+  if (error) throw new Error(error.message);
+  if (body.untagged === "guess" || body.untagged === "play" || body.untagged === "skip") await setSetting("music_untagged", body.untagged);
+  return await musicStyles();
 }
 
 // ─── house picks and invites ────────────────────────────────────────
@@ -1409,6 +1576,10 @@ Deno.serve(async (req) => {
       case "radio-now": return await radioNow(body);
       case "music-facts": return await musicFacts(body);
       case "music-wave": return await musicWave(body);
+      case "music-styles": return await musicStyles();
+      case "track-all": return await trackAll(m, body);
+      case "track-fix": return await trackFix(m, body);
+      case "styles-save": return await stylesSave(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
