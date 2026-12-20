@@ -651,17 +651,20 @@ async function factsKey() {
 async function music(m: Member) {
   const lib = await musicLibraryId();
   if (!lib) return null;
-  const [recentRes, record, open, listKey, scanKey] = await Promise.all([
+  const [recentRes, record, open, listKey, scanKey, list] = await Promise.all([
     jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`),
     recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }),
     getSetting<boolean>("music_requests_open"),
     m.is_admin ? lidarrListKey() : Promise.resolve(null),
     m.is_admin ? factsKey() : Promise.resolve(null),
+    // the version of the night's song list, so the page knows whether its copy is current
+    db.from("deise_music_list").select("ver").eq("id", 1).maybeSingle().then((r) => r.data?.ver ?? null, () => null),
   ]);
   const recent = recentRes.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
   return {
     library: lib, record, recent,
     requestsOpen: open !== false,
+    listVer: list,
     // Admins only: the address to paste into Lidarr → Settings → Import Lists → Custom List
     lidarrList: listKey ? `${env("SUPABASE_URL")}/functions/v1/deise-members?lidarr=${listKey}` : undefined,
     // Admins only: pasted into `music_facts.py --set-key` on the server
@@ -820,6 +823,127 @@ async function factsUpload(body: Record<string, unknown>) {
 
 // The jukebox asks for the songs it is about to play or choose from (by songKey)
 // One song's loudness sketch, for the DJ decks' track picture (kept out of music-facts: it's 400 characters a song)
+// ─── the whole music library as one list, built at night (migration 20261220220000) ─────────
+// Jellyfin on the seedbox answers an unsorted page of 1,000 songs in one or two seconds, but a
+// search, a random pick or a sorted page of the same size takes 10-60 s. So once a night the
+// database (pg_cron) asks for steps here: pages of songs, albums and artists are read and kept,
+// then packed into one compressed list. Members' browsers download it once (about a megabyte)
+// and search, shuffle and pick songs themselves; Jellyfin only plays them.
+type ListState = { build: string; kind: "songs" | "albums" | "artists" | "pack"; next: number; part: number; started: number; done?: boolean; at?: number };
+// (a page of artists once took 54 s; the database waits up to 150 s for a step)
+const LIST_PAGE = 1000, LIST_BUDGET = 45e3, LIST_PAGE_WAIT = 90e3, LIST_EVERY = 20 * 3600e3;
+const LIST_KINDS = ["songs", "albums", "artists", "pack"] as const;
+type JfSong = JfItem & { AlbumId?: string; ArtistItems?: Array<{ Id: string; Name: string }>; AlbumArtists?: Array<{ Id: string; Name: string }>;
+  IndexNumber?: number; ParentIndexNumber?: number; PremiereDate?: string };
+// (an untagged file can carry year 1, from a PremiereDate of 0001-01-01)
+const yearOf = (i: JfSong) => { const y = i.ProductionYear || (i.PremiereDate ? +i.PremiereDate.slice(0, 4) : 0) || 0; return y >= 1900 && y <= 2100 ? y : 0; };
+
+function listPath(kind: string, lib: string, start: number) {
+  const page = `StartIndex=${start}&Limit=${LIST_PAGE}&EnableUserData=false&EnableTotalRecordCount=false`;
+  if (kind === "songs") return `/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=Audio&EnableImages=false&Fields=Genres,ProductionYear,PremiereDate&${page}`;
+  if (kind === "albums") return `/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&EnableImageTypes=Primary&ImageTypeLimit=1&Fields=ProductionYear,Genres&${page}`;
+  return `/Artists?ParentId=${lib}&EnableImages=false&Fields=Genres&${page}`;
+}
+// one page, made small: only what the Sounds page uses
+function listRows(kind: string, items: JfSong[]) {
+  if (kind === "songs") return items.map((i) => [i.Id, i.Name ?? "", i.AlbumId ?? "", (i.ArtistItems ?? []).map((a) => [a.Id, a.Name]),
+    (i.AlbumArtist ?? "").trim(), Math.round((i.RunTimeTicks ?? 0) / 1e6) / 10, i.IndexNumber ?? 0, i.ParentIndexNumber ?? 0, yearOf(i), i.Genres ?? []]);
+  if (kind === "albums") return items.map((i) => [i.Id, i.Name ?? "", (i.AlbumArtist ?? "").trim(), yearOf(i), i.ImageTags?.Primary ? 1 : 0,
+    (i.AlbumArtists ?? []).map((a) => [a.Id, a.Name]), i.Genres ?? []]);
+  return items.filter((i) => i.Genres?.length).map((i) => [i.Id, i.Name ?? "", i.Genres]);
+}
+
+async function musicListStep(body: Record<string, unknown>) {
+  const given = String(body.key ?? "");
+  const key = await getSetting<string>("music_list_cron");
+  if (!key || !/^[a-f0-9]{64}$/.test(given) || await sha256(given) !== await sha256(key)) return reply(403, { error: "Wrong key." });
+  const t0 = Date.now();
+  const lib = await musicLibraryId();
+  if (!lib) return reply(200, { done: true, why: "no music library" });
+  let st = await getSetting<ListState>("music_list_build");
+  if (!st || st.done) {
+    const { data: cur } = await db.from("deise_music_list").select("built_at").eq("id", 1).maybeSingle();
+    if (cur && Date.now() - new Date(cur.built_at).getTime() < LIST_EVERY) return reply(200, { done: true, idle: true });
+    st = { build: Date.now().toString(36), kind: "songs", next: 0, part: 0, started: Date.now() };
+    await db.from("deise_music_list_parts").delete().neq("build", st.build);
+    await setSetting("music_list_build", st);
+  }
+  let pages = 0;
+  while (st.kind !== "pack" && Date.now() - t0 < LIST_BUDGET) {
+    const res = await jf(listPath(st.kind, lib, st.next), { signal: AbortSignal.timeout(LIST_PAGE_WAIT) });
+    if (!res.ok) throw new Error(`music list ${st.kind} ${res.status}`);
+    const items = ((await res.json()) as { Items?: JfSong[] }).Items ?? [];
+    const { error } = await db.from("deise_music_list_parts").upsert({ build: st.build, kind: st.kind, part: st.part, rows: listRows(st.kind, items) });
+    if (error) throw new Error(error.message);
+    pages++;
+    if (items.length < LIST_PAGE) st = { ...st, kind: LIST_KINDS[LIST_KINDS.indexOf(st.kind) + 1], next: 0, part: 0 };
+    else st = { ...st, next: st.next + items.length, part: st.part + 1 };
+    await setSetting("music_list_build", st);
+  }
+  // packing gets a step of its own, with the whole time budget
+  if (st.kind !== "pack" || pages) return reply(200, { done: false, kind: st.kind, next: st.next, pages, ms: Date.now() - t0 });
+  const packed = await packMusicList(st.build, lib);
+  await db.from("deise_music_list_parts").delete().eq("build", st.build);
+  await setSetting("music_list_build", { ...st, done: true, at: Date.now() });
+  console.log(`music list ${packed.ver}: ${packed.songs} songs, ${packed.albums} albums, ${packed.bytes} bytes, built in ${Math.round((Date.now() - st.started) / 1000)} s`);
+  return reply(200, { done: true, ...packed });
+}
+
+async function packMusicList(build: string, lib: string) {
+  const part = async (kind: string) => {
+    const { data, error } = await db.from("deise_music_list_parts").select("rows").eq("build", build).eq("kind", kind).order("part");
+    if (error) throw new Error(error.message);
+    return (data ?? []).flatMap((r) => r.rows as unknown[][]);
+  };
+  const [songs, albums, artists] = [await part("songs"), await part("albums"), await part("artists")];
+  // genres and artists are written once and pointed at by number
+  const gIx = new Map<string, number>(), g: string[] = [];
+  const gid = (name: string) => { let i = gIx.get(name); if (i === undefined) { i = g.length; g.push(name); gIx.set(name, i); } return i; };
+  const aIx = new Map<string, number>(), ar: unknown[][] = [];
+  const aid = (id: string, name: string) => { let i = aIx.get(id); if (i === undefined) { i = ar.length; ar.push([id, name, []]); aIx.set(id, i); } return i; };
+  const al: unknown[][] = [], alIx = new Map<string, number>();
+  for (const [id, name, aa, year, img, aas, genres] of albums as [string, string, string, number, number, [string, string][], string[]][]) {
+    if (alIx.has(id)) continue;
+    alIx.set(id, al.length);
+    al.push([id, name, aa, year, img, aas.map(([i, n]) => aid(i, n)), genres.map(gid)]);
+  }
+  const s: unknown[][] = [], seen = new Set<string>();
+  for (const [id, name, albumId, arts, aa, secs, n, disc, year, genres] of songs as [string, string, string, [string, string][], string, number, number, number, number, string[]][]) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    s.push([id, name, alIx.get(albumId) ?? -1, arts.map(([i, nm]) => aid(i, nm)), secs, n, disc, year, genres.map(gid), arts.length ? "" : aa]);
+  }
+  // artists' own genres (Jellyfin fills them from MusicBrainz/AudioDB), for songs that have none
+  for (const [id, , genres] of artists as [string, string, string[]][]) {
+    const i = aIx.get(id);
+    if (i !== undefined) ar[i][2] = genres.map(gid);
+  }
+  // the version comes from the contents, so a night with no new music changes nothing for the browsers
+  const body = JSON.stringify({ lib, g, ar, al, s });
+  const ver = `${(await sha256(body)).slice(0, 12)}-${s.length}`;
+  const json = `{"v":1,"ver":"${ver}","at":${Date.now()},${body.slice(1)}`;
+  const gz = new Uint8Array(await new Response(new Blob([json]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < gz.length; i += 0x8000) bin += String.fromCharCode(...gz.subarray(i, i + 0x8000));
+  const { error } = await db.from("deise_music_list").upsert({ id: 1, ver, songs: s.length, albums: al.length, built_at: new Date().toISOString(), gz: btoa(bin) });
+  if (error) throw new Error(error.message);
+  return { ver, songs: s.length, albums: al.length, bytes: gz.length };
+}
+
+// The list for a member's browser: a small JSON answer when it already has this version (or there's
+// none yet); otherwise the compressed list itself (about 2 MB for 42,000 songs), as plain bytes that
+// the page unpacks (DecompressionStream), so nothing on the way re-encodes it.
+async function musicList(body: Record<string, unknown>) {
+  const { data: head } = await db.from("deise_music_list").select("ver").eq("id", 1).maybeSingle();
+  if (!head) return reply(200, { none: true });
+  if (typeof body.ver === "string" && body.ver === head.ver) return reply(200, { same: true, ver: head.ver });
+  const { data } = await db.from("deise_music_list").select("gz").eq("id", 1).maybeSingle();
+  const bin = atob(String(data?.gz ?? ""));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Response(bytes, { status: 200, headers: { ...cors, "Content-Type": "application/octet-stream", "Cache-Control": "no-store" } });
+}
+
 async function musicWave(body: Record<string, unknown>) {
   const k = String(body.k ?? ""), len = num(body.len, 1, 7200);
   if (!/^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)) return reply(400, { error: "Which song?" });
@@ -1636,6 +1760,7 @@ Deno.serve(async (req) => {
     if (body.action === "decide-info") return await decideInfo(body);
     if (body.action === "decide") return await decideAct(body);
     if (body.action === "facts-upload") return await factsUpload(body);
+    if (body.action === "music-list-step") return await musicListStep(body);
     const m = await member(body.token);
     if (!m) return signedOut();
     switch (body.action) {
@@ -1659,6 +1784,7 @@ Deno.serve(async (req) => {
       case "radio-now": return await radioNow(body);
       case "music-facts": return await musicFacts(body);
       case "music-wave": return await musicWave(body);
+      case "music-list": return await musicList(body);
       case "music-styles": return await musicStyles();
       case "track-all": return await trackAll(m, body);
       case "track-fix": return await trackFix(m, body);
