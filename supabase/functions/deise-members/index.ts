@@ -837,7 +837,42 @@ const DEFAULT_STYLES = [
 async function musicStyles() {
   const styles = await getSetting<unknown[]>("music_styles");
   const untagged = await getSetting<string>("music_untagged");
-  return reply(200, { styles: Array.isArray(styles) && styles.length ? styles : DEFAULT_STYLES, untagged: untagged ?? "guess" });
+  // styles set per artist / per album on Track Check's "By artist" list (they beat genre guesses)
+  const artists = await getSetting<Record<string, [string, string]>>("music_artist_styles");
+  const albums = await getSetting<Record<string, string>>("music_album_styles");
+  return reply(200, { styles: Array.isArray(styles) && styles.length ? styles : DEFAULT_STYLES, untagged: untagged ?? "guess",
+    artists: artists ?? {}, albums: albums ?? {} });
+}
+
+// Track Check "By artist": set (or with null, remove) a style for whole artists and albums.
+//   { artists: { "<artist key>": ["<style id>", "<Jellyfin artist id>"] | null }, albums: { "<album id>": "<style id>" | null } }
+//   { reset: true } removes every artist and album style (songs go back to genre guesses; hand fixes stay)
+const ARTIST_KEY_RE = /^[a-z0-9]{1,80}$/, STYLE_ID_RE = /^[a-z0-9-]{1,40}$/, JF_ID_RE = /^[a-f0-9]{32}$/;
+async function artistStylesSave(m: Member, body: Record<string, unknown>) {
+  if (!m.is_admin) return reply(403, { error: "Admins only." });
+  if (body.reset === true) {
+    await db.from("deise_settings").delete().in("key", ["music_artist_styles", "music_album_styles"]);
+    return await musicStyles();
+  }
+  const artists = (await getSetting<Record<string, [string, string]>>("music_artist_styles")) ?? {};
+  const albums = (await getSetting<Record<string, string>>("music_album_styles")) ?? {};
+  const ain = (body.artists ?? {}) as Record<string, unknown>, bin = (body.albums ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(ain).slice(0, 5000)) {
+    if (!ARTIST_KEY_RE.test(k)) continue;
+    if (v === null) { delete artists[k]; continue; }
+    if (!Array.isArray(v) || !STYLE_ID_RE.test(String(v[0]))) continue;
+    artists[k] = [String(v[0]), JF_ID_RE.test(String(v[1] ?? "")) ? String(v[1]) : ""]
+  }
+  for (const [k, v] of Object.entries(bin).slice(0, 5000)) {
+    if (!JF_ID_RE.test(k)) continue;
+    if (v === null) { delete albums[k]; continue; }
+    if (!STYLE_ID_RE.test(String(v))) continue;
+    albums[k] = String(v)
+  }
+  if (Object.keys(artists).length > 20000 || Object.keys(albums).length > 20000) return reply(400, { error: "Too many." });
+  await setSetting("music_artist_styles", artists);
+  await setSetting("music_album_styles", albums);
+  return await musicStyles();
 }
 
 // Track Check: every measured song in pages of 4000, compact: [k, len, bpm, bpm_conf, bar, mkey, key_conf, e10, steady, wander, artist, title, genre, sections?]
@@ -1580,6 +1615,7 @@ Deno.serve(async (req) => {
       case "track-all": return await trackAll(m, body);
       case "track-fix": return await trackFix(m, body);
       case "styles-save": return await stylesSave(m, body);
+      case "artist-styles-save": return await artistStylesSave(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
       default: return reply(400, { error: "Unknown action." });
