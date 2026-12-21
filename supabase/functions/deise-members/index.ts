@@ -821,6 +821,28 @@ async function factsUpload(body: Record<string, unknown>) {
     extras: [...out.values()].filter((r) => r.extra).length });
 }
 
+// The detailed 3-band waveforms from music_facts.py --waves (migration 20261221020000): rows of
+// [songKey, length, slices], 10 slices a second, 2 base64url characters each (15 minutes at most)
+const W3_RE = /^[A-Za-z0-9_-]{20,18000}$/;
+async function wavesUpload(body: Record<string, unknown>) {
+  const given = String(body.key ?? "");
+  const key = await getSetting<string>("music_facts_key");
+  if (!key || !/^[a-f0-9]{64}$/.test(given) || await sha256(given) !== await sha256(key)) return reply(403, { error: "Wrong key." });
+  const rows = Array.isArray(body.rows) ? body.rows.slice(0, 200) : [];
+  const out = new Map<string, { k: string; len: number; w: string; updated_at: string }>();
+  for (const r of rows) {
+    if (!Array.isArray(r) || r.length < 3) continue;
+    const k = String(r[0] ?? ""), len = num(r[1], 1, 7200), w = String(r[2] ?? "");
+    if (!KEY_RE.test(k) || len === null || !W3_RE.test(w) || w.length % 2) continue;
+    out.set(`${k}|${Math.round(len)}`, { k, len: Math.round(len), w, updated_at: new Date().toISOString() });
+  }
+  if (out.size) {
+    const { error } = await db.from("deise_music_waves").upsert([...out.values()], { onConflict: "k,len" });
+    if (error) throw new Error(error.message);
+  }
+  return reply(200, { ok: true, saved: out.size });
+}
+
 // The jukebox asks for the songs it is about to play or choose from (by songKey)
 // One song's loudness sketch, for the DJ decks' track picture (kept out of music-facts: it's 400 characters a song)
 // ─── the whole music library as one list, built at night (migration 20261220220000) ─────────
@@ -950,9 +972,13 @@ async function musicWave(body: Record<string, unknown>) {
   const { data, error } = await db.from("deise_music_facts").select("len,wave").eq("k", k).not("wave", "is", null);
   if (error) throw new Error(error.message);
   const rows = data ?? [];
-  const best = rows.filter((r) => len === null || Math.abs(r.len - len) <= 3)
+  const near = <T extends { len: number }>(list: T[]) => list.filter((r) => len === null || Math.abs(r.len - len) <= 3)
     .sort((a, b) => Math.abs(a.len - (len ?? a.len)) - Math.abs(b.len - (len ?? b.len)))[0];
-  return reply(200, { wave: best?.wave ?? null });
+  const best = near(rows);
+  // the detailed 3-band waveform, once the scan has made one (an older database without the table: none)
+  const w3q = await db.from("deise_music_waves").select("len,w").eq("k", k);
+  const w3 = w3q.error ? null : near(w3q.data ?? []);
+  return reply(200, { wave: best?.wave ?? null, w3: w3?.w ?? null, w3len: w3?.len ?? null });
 }
 async function musicFacts(body: Record<string, unknown>) {
   const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => KEY_RE.test(k)))].slice(0, 400);
@@ -1760,6 +1786,7 @@ Deno.serve(async (req) => {
     if (body.action === "decide-info") return await decideInfo(body);
     if (body.action === "decide") return await decideAct(body);
     if (body.action === "facts-upload") return await factsUpload(body);
+    if (body.action === "waves-upload") return await wavesUpload(body);
     if (body.action === "music-list-step") return await musicListStep(body);
     const m = await member(body.token);
     if (!m) return signedOut();
