@@ -944,6 +944,48 @@ async function musicList(body: Record<string, unknown>) {
   return new Response(bytes, { status: 200, headers: { ...cors, "Content-Type": "application/octet-stream", "Cache-Control": "no-store" } });
 }
 
+// ── the Auto DJ's lessons (21 Dec 2026): what each member's own mixing, votes and skips taught it ──
+// dj-learn { lessons: [{ lid, ...lesson }] } adds or replaces (same lid) up to 50 at a time;
+// dj-lessons returns the member's newest 3,000. A lesson is a small object of short fields; anything
+// else is dropped, so the table only ever holds what the page's learner reads.
+const LESSON_NUM = ["at", "out", "in", "bars", "secs", "v", "after"];
+const LESSON_STR = ["a", "b", "aa", "ba"];
+function cleanLesson(x: Record<string, unknown>): Record<string, unknown> | null {
+  const t = x.t;
+  if (t !== "mix" && t !== "vote" && t !== "skip") return null;
+  const o: Record<string, unknown> = { t };
+  for (const k of LESSON_STR) if (typeof x[k] === "string") o[k] = (x[k] as string).slice(0, 200);
+  for (const k of LESSON_NUM) if (typeof x[k] === "number" && isFinite(x[k] as number)) o[k] = Math.round((x[k] as number) * 100) / 100;
+  if (typeof x.bass === "boolean") o.bass = x.bass;
+  if (typeof x.during === "boolean") o.during = x.during;
+  if (!o.a || !o.b) return null;
+  return o;
+}
+async function djLearn(m: Member, body: Record<string, unknown>) {
+  const list = Array.isArray(body.lessons) ? body.lessons.slice(0, 50) : [];
+  const rows = [];
+  for (const x of list) {
+    if (!x || typeof x !== "object") continue;
+    const lid = typeof (x as Record<string, unknown>).lid === "string" ? ((x as Record<string, unknown>).lid as string).slice(0, 60) : "";
+    const lesson = cleanLesson(x as Record<string, unknown>);
+    if (!lid || !lesson) continue;
+    rows.push({ user_id: m.user_id, lid, lesson });
+  }
+  if (!rows.length) return reply(200, { saved: 0 });
+  const { error } = await db.from("deise_dj_lessons").upsert(rows, { onConflict: "user_id,lid" });
+  if (error) return reply(500, { error: "Couldn't save the DJ's lessons." });
+  return reply(200, { saved: rows.length });
+}
+async function djForget(m: Member) {
+  const { error } = await db.from("deise_dj_lessons").delete().eq("user_id", m.user_id);
+  return reply(error ? 500 : 200, error ? { error: "Couldn't forget the lessons." } : { forgotten: true });
+}
+async function djLessons(m: Member) {
+  const { data, error } = await db.from("deise_dj_lessons").select("lid, lesson").eq("user_id", m.user_id).order("id", { ascending: false }).limit(3000);
+  if (error) return reply(200, { lessons: [], missing: true });
+  return reply(200, { lessons: (data || []).map((r: { lid: string; lesson: Record<string, unknown> }) => ({ lid: r.lid, ...r.lesson })) });
+}
+
 async function musicWave(body: Record<string, unknown>) {
   const k = String(body.k ?? ""), len = num(body.len, 1, 7200);
   if (!/^[a-z0-9]{0,120}\|[a-z0-9]{1,160}$/.test(k)) return reply(400, { error: "Which song?" });
@@ -1789,6 +1831,9 @@ Deno.serve(async (req) => {
       case "track-all": return await trackAll(m, body);
       case "track-fix": return await trackFix(m, body);
       case "styles-save": return await stylesSave(m, body);
+      case "dj-learn": return await djLearn(m, body);
+      case "dj-lessons": return await djLessons(m);
+      case "dj-forget": return await djForget(m);
       case "artist-styles-save": return await artistStylesSave(m, body);
       case "tmdb-connect": return await tmdbConnect(m);
       case "tmdb-finish": return await tmdbFinish(m, body);
