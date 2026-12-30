@@ -996,20 +996,35 @@ async function musicWave(body: Record<string, unknown>) {
     .sort((a, b) => Math.abs(a.len - (len ?? a.len)) - Math.abs(b.len - (len ?? b.len)))[0];
   return reply(200, { wave: best?.wave ?? null });
 }
+// The beat through a song, from its track picture (200 slices, 2 base-36 letters each: level, bass):
+// bc = the share of the song (first and last 5% left out) where the bass is at least 0.6 of its usual
+// level, bg = the longest stretch without it, both in %. Owner, 30 Dec: "the beat is everything"; in his
+// votes, pairs where a record loses its bass for over a fifth of its length were 27% good, against 53%.
+function beatShape(wave: unknown): { bc: number | null; bg: number | null } {
+  if (typeof wave !== "string" || wave.length < 40) return { bc: null, bg: null };
+  const bs: number[] = [];
+  for (let i = 0; i + 1 < wave.length; i += 2) bs.push(parseInt(wave[i + 1], 36) || 0);
+  const n = bs.length, body = bs.slice(Math.floor(n * 0.05), Math.ceil(n * 0.95));
+  const m = [...body].sort((x, y) => x - y)[Math.floor(body.length / 2)] || 0;
+  if (!m) return { bc: 0, bg: 100 };
+  let gap = 0, cur = 0, on = 0;
+  for (const x of body) { if (x >= 0.6 * m) { on++; cur = 0; } else gap = Math.max(gap, ++cur); }
+  return { bc: Math.round(on / body.length * 100), bg: Math.round(gap / body.length * 100) };
+}
 async function musicFacts(body: Record<string, unknown>) {
   const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => KEY_RE.test(k)))].slice(0, 400);
   const facts: unknown[] = [], fixes: unknown[] = [];
   for (let i = 0; i < keys.length; i += 80) {
     const part = keys.slice(i, i + 80);
     const [f, x] = await Promise.all([
-      db.from("deise_music_facts").select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy,extra").in("k", part),
+      db.from("deise_music_facts").select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy,extra,wave").in("k", part),
       db.from("deise_music_fix").select(FIX_COLS).in("k", part),
     ]);
     if (f.error) throw new Error(f.error.message);
     for (const r of f.data ?? []) {
       // the jukebox only needs these from the extras (names and genre stay on the server)
       const e = (r.extra ?? {}) as Record<string, unknown>;
-      facts.push({ ...r, extra: undefined, e10: e.e ?? null, steady: e.s ?? null, sec: e.sec ?? null, kf: e.kf ?? null });
+      facts.push({ ...r, extra: undefined, wave: undefined, ...beatShape(r.wave), e10: e.e ?? null, steady: e.s ?? null, sec: e.sec ?? null, kf: e.kf ?? null });
     }
     if (!x.error) for (const r of x.data ?? []) fixes.push(r);
   }
