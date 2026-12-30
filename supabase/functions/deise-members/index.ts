@@ -1022,20 +1022,35 @@ async function musicWave(body: Record<string, unknown>) {
   const w3 = w3q.error ? null : near(w3q.data ?? []);
   return reply(200, { wave: best?.wave ?? null, w3: w3?.w ?? null, w3len: w3?.len ?? null });
 }
+// The beat through a song, from its track picture (200 slices, 2 base-36 letters each: level, bass):
+// bc = the share of the song (first and last 5% left out) where the bass is at least 0.6 of its usual
+// level, bg = the longest stretch without it, both in %. Owner, 30 Dec: "the beat is everything"; in his
+// votes, pairs where a record loses its bass for over a fifth of its length were 27% good, against 53%.
+function beatShape(wave: unknown): { bc: number | null; bg: number | null } {
+  if (typeof wave !== "string" || wave.length < 40) return { bc: null, bg: null };
+  const bs: number[] = [];
+  for (let i = 0; i + 1 < wave.length; i += 2) bs.push(parseInt(wave[i + 1], 36) || 0);
+  const n = bs.length, body = bs.slice(Math.floor(n * 0.05), Math.ceil(n * 0.95));
+  const m = [...body].sort((x, y) => x - y)[Math.floor(body.length / 2)] || 0;
+  if (!m) return { bc: 0, bg: 100 };
+  let gap = 0, cur = 0, on = 0;
+  for (const x of body) { if (x >= 0.6 * m) { on++; cur = 0; } else gap = Math.max(gap, ++cur); }
+  return { bc: Math.round(on / body.length * 100), bg: Math.round(gap / body.length * 100) };
+}
 async function musicFacts(body: Record<string, unknown>) {
   const keys = [...new Set((Array.isArray(body.keys) ? body.keys : []).map(String).filter((k) => KEY_RE.test(k)))].slice(0, 400);
   const facts: unknown[] = [], fixes: unknown[] = [];
   for (let i = 0; i < keys.length; i += 80) {
     const part = keys.slice(i, i + 80);
     const [f, x] = await Promise.all([
-      db.from("deise_music_facts").select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy,extra").in("k", part),
+      db.from("deise_music_facts").select("k,len,bpm,bpm_conf,beat,bar,lufs,lead_in,outro,ends,mkey,key_conf,energy,extra,wave").in("k", part),
       db.from("deise_music_fix").select(FIX_COLS).in("k", part),
     ]);
     if (f.error) throw new Error(f.error.message);
     for (const r of f.data ?? []) {
       // the jukebox only needs these from the extras (names and genre stay on the server)
       const e = (r.extra ?? {}) as Record<string, unknown>;
-      facts.push({ ...r, extra: undefined, e10: e.e ?? null, steady: e.s ?? null, sec: e.sec ?? null, kf: e.kf ?? null });
+      facts.push({ ...r, extra: undefined, wave: undefined, ...beatShape(r.wave), e10: e.e ?? null, steady: e.s ?? null, sec: e.sec ?? null, kf: e.kf ?? null });
     }
     if (!x.error) for (const r of x.data ?? []) fixes.push(r);
   }
@@ -1135,6 +1150,31 @@ async function trackAll(m: Member, body: Record<string, unknown>) {
     }
   }
   return reply(200, { rows, more: true, fixes: page === 0 ? await allFixes() : undefined });
+}
+// Every measured song's tempo, for the Auto DJ to look across the whole library (owner, 30 Dec: picks
+// came from too small a pool, so it jumped tempo). Any member: only [song key, length, BPM, beat
+// confidence], 4,000 a page, plus the BPMs fixed by hand on page 0.
+async function factsAll(body: Record<string, unknown>) {
+  const page = int(body.page, 0, 100) ?? 0, size = 4000;
+  const rows: unknown[] = [];
+  let more = true;
+  for (let off = page * size; off < (page + 1) * size; off += 1000) {
+    const { data, error } = await db.from("deise_music_facts").select("k,len,bpm,bpm_conf").order("k").order("len").range(off, off + 999);
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) rows.push([r.k, r.len, r.bpm, r.bpm_conf]);
+    if ((data ?? []).length < 1000) { more = false; break; }
+  }
+  let fixes: unknown[] | undefined;
+  if (page === 0) {
+    fixes = [];
+    for (let off = 0; ; off += 1000) {
+      const { data, error } = await db.from("deise_music_fix").select("k,bpm,skip").or("bpm.not.is.null,skip.eq.true").order("k").range(off, off + 999);
+      if (error) break;
+      for (const r of data ?? []) fixes.push([r.k, r.bpm, r.skip ? 1 : 0]);
+      if ((data ?? []).length < 1000) break;
+    }
+  }
+  return reply(200, { rows, more, fixes });
 }
 async function allFixes() {
   const out: unknown[] = [];
@@ -1855,6 +1895,7 @@ Deno.serve(async (req) => {
       case "music-wave": return await musicWave(body);
       case "music-list": return await musicList(body);
       case "music-styles": return await musicStyles();
+      case "facts-all": return await factsAll(body);
       case "track-all": return await trackAll(m, body);
       case "track-fix": return await trackFix(m, body);
       case "styles-save": return await stylesSave(m, body);
