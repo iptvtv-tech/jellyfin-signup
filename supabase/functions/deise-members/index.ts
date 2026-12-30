@@ -1110,6 +1110,31 @@ async function trackAll(m: Member, body: Record<string, unknown>) {
   }
   return reply(200, { rows, more: true, fixes: page === 0 ? await allFixes() : undefined });
 }
+// Every measured song's tempo, for the Auto DJ to look across the whole library (owner, 30 Dec: picks
+// came from too small a pool, so it jumped tempo). Any member: only [song key, length, BPM, beat
+// confidence], 4,000 a page, plus the BPMs fixed by hand on page 0.
+async function factsAll(body: Record<string, unknown>) {
+  const page = int(body.page, 0, 100) ?? 0, size = 4000;
+  const rows: unknown[] = [];
+  let more = true;
+  for (let off = page * size; off < (page + 1) * size; off += 1000) {
+    const { data, error } = await db.from("deise_music_facts").select("k,len,bpm,bpm_conf").order("k").order("len").range(off, off + 999);
+    if (error) throw new Error(error.message);
+    for (const r of data ?? []) rows.push([r.k, r.len, r.bpm, r.bpm_conf]);
+    if ((data ?? []).length < 1000) { more = false; break; }
+  }
+  let fixes: unknown[] | undefined;
+  if (page === 0) {
+    fixes = [];
+    for (let off = 0; ; off += 1000) {
+      const { data, error } = await db.from("deise_music_fix").select("k,bpm,skip").or("bpm.not.is.null,skip.eq.true").order("k").range(off, off + 999);
+      if (error) break;
+      for (const r of data ?? []) fixes.push([r.k, r.bpm, r.skip ? 1 : 0]);
+      if ((data ?? []).length < 1000) break;
+    }
+  }
+  return reply(200, { rows, more, fixes });
+}
 async function allFixes() {
   const out: unknown[] = [];
   for (let off = 0; ; off += 1000) {
@@ -1828,6 +1853,7 @@ Deno.serve(async (req) => {
       case "music-wave": return await musicWave(body);
       case "music-list": return await musicList(body);
       case "music-styles": return await musicStyles();
+      case "facts-all": return await factsAll(body);
       case "track-all": return await trackAll(m, body);
       case "track-fix": return await trackFix(m, body);
       case "styles-save": return await stylesSave(m, body);
