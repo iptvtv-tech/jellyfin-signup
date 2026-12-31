@@ -179,6 +179,35 @@ async function getBigSetting<T>(key: string): Promise<T | null> {
   return v;
 }
 
+// The two slow lists (films and series; album artists) can take a minute to read when the server is
+// busy. An old copy is used straight away and a new one is fetched after the answer has gone out, so
+// no page waits for it. "<key>_busy" keeps two copies of the function from asking at the same time.
+const LIST_FRESH = 6 * 3600000, LIST_CLAIM = 5 * 60e3;
+const refreshing = new Set<string>();
+async function keptList<T extends { at: number }>(key: string, make: () => Promise<T>): Promise<T> {
+  const cached = await getBigSetting<T>(key);
+  if (!cached) return await make();
+  if (Date.now() - cached.at >= LIST_FRESH && !refreshing.has(key)) {
+    refreshing.add(key);
+    const job = (async () => {
+      const busy = await getSetting<{ at: number }>(`${key}_busy`);
+      if (busy && Date.now() - busy.at < LIST_CLAIM) return;
+      await setSetting(`${key}_busy`, { at: Date.now() });
+      await make();
+    })().catch((e) => logError(key, null, String(e))).catch(() => {}).finally(() => refreshing.delete(key));
+    (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime?.waitUntil(job);
+  }
+  return cached;
+}
+
+// Waits at most ms for a piece of a page, then carries on with `instead`.
+function within<T, U>(ms: number, p: Promise<T>, instead: U): Promise<T | U> {
+  let t = 0;
+  return Promise.race([p, new Promise<U>((ok) => { t = setTimeout(() => ok(instead), ms) as unknown as number; })])
+    .finally(() => clearTimeout(t));
+}
+const PIECE_WAIT = 8000;
+
 // ─── sessions ───────────────────────────────────────────────────────
 type Member = { user_id: string; user_name: string; is_admin: boolean; is_kid: boolean };
 
@@ -256,9 +285,9 @@ const card = (i: JfItem) => ({
 });
 
 // tmdb id -> Jellyfin item, for films and series in the library (cached for 6 hours)
-async function libraryIndex(): Promise<Record<string, { id: string; name: string }>> {
-  const cached = await getBigSetting<{ at: number; map: Record<string, { id: string; name: string }> }>("library_index");
-  if (cached && Date.now() - cached.at < 6 * 3600000) return cached.map;
+type LibraryIndex = { at: number; map: Record<string, { id: string; name: string }> };
+const libraryIndex = async () => (await keptList<LibraryIndex>("library_index", readLibraryIndex)).map;
+async function readLibraryIndex(): Promise<LibraryIndex> {
   const res = await jf("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableImages=false&EnableUserData=false");
   if (!res.ok) throw new Error(`library ${res.status}`);
   const { Items } = await res.json() as { Items: JfItem[] };
@@ -267,9 +296,10 @@ async function libraryIndex(): Promise<Record<string, { id: string; name: string
     const t = i.ProviderIds?.Tmdb;
     if (t) map[`${i.Type === "Series" ? "tv" : "movie"}:${t}`] = { id: i.Id, name: i.Name };
   }
-  await setSetting("library_index", { at: Date.now(), map });
+  const out = { at: Date.now(), map };
+  await setSetting("library_index", out);
   bigCache.delete("library_index");
-  return map;
+  return out;
 }
 
 function isoWeek(d = new Date()) {
@@ -346,8 +376,8 @@ async function home(m: Member) {
     music(m).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
   ]);
   const [feat, latestRes, notices, reqs, picks] = await Promise.all([
-    featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
-    jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
+    within(PIECE_WAIT, featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }), null),
+    within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`), null),
     db.from("deise_notices").select("id, body, created_at, show_until").order("created_at", { ascending: false }).limit(10),
     db.from("deise_requests").select("id, user_id, user_name, tmdb_id, mbid, media_type, title, year, poster_path, status, created_at, parts")
       .order("created_at", { ascending: false }).limit(60),
@@ -355,7 +385,7 @@ async function home(m: Member) {
   ]);
 
   const recent: ReturnType<typeof card>[] = [];
-  if (latestRes.ok) {
+  if (latestRes?.ok) {
     const seen = new Set<string>();
     for (const i of await latestRes.json() as JfItem[]) {
       const c = card(i);
@@ -395,8 +425,8 @@ async function home(m: Member) {
   let shownPicks = Object.values(tally).sort((a, b) => b.votes - a.votes);
   const ids = [...new Set([...(feat ? [feat.id] : []), ...shownPicks.slice(0, 40).map((p) => p.id)])];
   if (ids.length) {
-    const vis = await jf(`/Users/${m.user_id}/Items?Ids=${ids.join(",")}&EnableImages=false&EnableUserData=false`);
-    const allowed = vis.ok ? new Set(((await vis.json()) as { Items: JfItem[] }).Items.map((i) => i.Id)) : new Set<string>();
+    const vis = await within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items?Ids=${ids.join(",")}&EnableImages=false&EnableUserData=false`), null);
+    const allowed = vis?.ok ? new Set(((await vis.json()) as { Items: JfItem[] }).Items.map((i) => i.Id)) : new Set<string>();
     if (feat && !allowed.has(feat.id)) shownFeat = null;
     shownPicks = shownPicks.filter((p) => allowed.has(p.id));
   }
@@ -578,9 +608,9 @@ async function musicLibraryId(): Promise<string | null> {
 }
 
 // MusicBrainz ids and lower-case names of the album artists on the shelves (cached for 6 hours)
-async function musicIndex(): Promise<{ mbids: string[]; names: string[] }> {
-  const cached = await getBigSetting<{ at: number; mbids: string[]; names: string[] }>("music_index");
-  if (cached && Date.now() - cached.at < 6 * 3600000) return cached;
+type MusicIndex = { at: number; mbids: string[]; names: string[] };
+const musicIndex = () => keptList<MusicIndex>("music_index", readMusicIndex);
+async function readMusicIndex(): Promise<MusicIndex> {
   const lib = await musicLibraryId();
   const res = await jf(`/Artists/AlbumArtists?Fields=ProviderIds&EnableImages=false&EnableUserData=false${lib ? `&ParentId=${lib}` : ""}`);
   if (!res.ok) throw new Error(`album artists ${res.status}`);
@@ -652,15 +682,15 @@ async function music(m: Member) {
   const lib = await musicLibraryId();
   if (!lib) return null;
   const [recentRes, record, open, listKey, scanKey, list] = await Promise.all([
-    jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`),
-    recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }),
+    within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`), null),
+    within(PIECE_WAIT, recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }), null),
     getSetting<boolean>("music_requests_open"),
     m.is_admin ? lidarrListKey() : Promise.resolve(null),
     m.is_admin ? factsKey() : Promise.resolve(null),
     // the version of the night's song list, so the page knows whether its copy is current
     db.from("deise_music_list").select("ver").eq("id", 1).maybeSingle().then((r) => r.data?.ver ?? null, () => null),
   ]);
-  const recent = recentRes.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
+  const recent = recentRes?.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
   return {
     library: lib, record, recent,
     requestsOpen: open !== false,
