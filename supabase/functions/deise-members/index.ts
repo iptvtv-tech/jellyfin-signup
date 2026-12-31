@@ -151,21 +151,42 @@ const setSetting = (key: string, value: unknown) =>
 
 // Keeps a finished answer that takes several slow Picture House calls to work out (film of the
 // week, record of the week) for a few minutes: in this copy of the function, and in deise_settings
-// for the next copy. A change in Jellyfin (e.g. a new "Film of the week") shows within that time.
+// for the next copy. After that time the old answer is still used, and a new one is worked out once the
+// page has gone out, so a change in Jellyfin (e.g. a new "Film of the week") shows on the next visit.
+// An empty answer (Jellyfin too busy to say) never replaces a good one.
 const remembered = new Map<string, { at: number; v: unknown }>();
 async function remember<T>(key: string, ms: number, make: () => Promise<T>): Promise<T> {
   const mem = remembered.get(key);
   if (mem && Date.now() - mem.at < ms) return mem.v as T;
+  const fresh = async () => {
+    const v = await make();
+    if (v == null) return v;
+    const entry = { at: Date.now(), v };
+    remembered.set(key, entry);
+    await setSetting(key, entry);
+    return v;
+  };
   const saved = await getSetting<{ at: number; v: T }>(key).catch(() => null);
-  if (saved && typeof saved.at === "number" && Date.now() - saved.at < ms) {
-    remembered.set(key, saved);
-    return saved.v;
-  }
-  const v = await make();
-  const entry = { at: Date.now(), v };
-  remembered.set(key, entry);
-  await setSetting(key, entry);
-  return v;
+  if (!saved || typeof saved.at !== "number" || saved.v == null) return await fresh();
+  if (Date.now() - saved.at < ms) remembered.set(key, saved);
+  else afterwards(key, fresh);
+  return saved.v;
+}
+
+// Does a slow job after the answer has gone out. "<key>_busy" keeps two copies of the function
+// from asking Jellyfin for the same thing at the same time.
+const JOB_CLAIM = 5 * 60e3;
+const underWay = new Set<string>();
+function afterwards(key: string, make: () => Promise<unknown>) {
+  if (underWay.has(key)) return;
+  underWay.add(key);
+  const job = (async () => {
+    const busy = await getSetting<{ at: number }>(`${key}_busy`);
+    if (busy && Date.now() - busy.at < JOB_CLAIM) return;
+    await setSetting(`${key}_busy`, { at: Date.now() });
+    await make();
+  })().catch((e) => logError(key, null, String(e))).catch(() => {}).finally(() => underWay.delete(key));
+  (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime?.waitUntil(job);
 }
 
 // The big lists (library index, artists on the shelves) are read from deise_settings on many
@@ -180,23 +201,12 @@ async function getBigSetting<T>(key: string): Promise<T | null> {
 }
 
 // The two slow lists (films and series; album artists) can take a minute to read when the server is
-// busy. An old copy is used straight away and a new one is fetched after the answer has gone out, so
-// no page waits for it. "<key>_busy" keeps two copies of the function from asking at the same time.
-const LIST_FRESH = 6 * 3600000, LIST_CLAIM = 5 * 60e3;
-const refreshing = new Set<string>();
+// busy: an old copy is used straight away and a new one is fetched afterwards, so no page waits for it.
+const LIST_FRESH = 6 * 3600000;
 async function keptList<T extends { at: number }>(key: string, make: () => Promise<T>): Promise<T> {
   const cached = await getBigSetting<T>(key);
   if (!cached) return await make();
-  if (Date.now() - cached.at >= LIST_FRESH && !refreshing.has(key)) {
-    refreshing.add(key);
-    const job = (async () => {
-      const busy = await getSetting<{ at: number }>(`${key}_busy`);
-      if (busy && Date.now() - busy.at < LIST_CLAIM) return;
-      await setSetting(`${key}_busy`, { at: Date.now() });
-      await make();
-    })().catch((e) => logError(key, null, String(e))).catch(() => {}).finally(() => refreshing.delete(key));
-    (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime?.waitUntil(job);
-  }
+  if (Date.now() - cached.at >= LIST_FRESH) afterwards(key, make);
   return cached;
 }
 
@@ -384,13 +394,17 @@ async function home(m: Member) {
     db.from("deise_picks").select("item_id, item_name, user_id").limit(2000),
   ]);
 
-  const recent: ReturnType<typeof card>[] = [];
+  let recent: ReturnType<typeof card>[] = [];
   if (latestRes?.ok) {
     const seen = new Set<string>();
     for (const i of await latestRes.json() as JfItem[]) {
       const c = card(i);
       if (!seen.has(c.id)) { seen.add(c.id); recent.push(c); }
     }
+    if (recent.length) await setSetting(`latest:${m.user_id}`, recent);
+  } else {
+    // Jellyfin is too busy to say: show what this member saw last time
+    recent = await getSetting<typeof recent>(`latest:${m.user_id}`).catch(() => null) ?? [];
   }
 
   // Approved requests that have since arrived in the library become "ready"
