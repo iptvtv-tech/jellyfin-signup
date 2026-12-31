@@ -151,21 +151,42 @@ const setSetting = (key: string, value: unknown) =>
 
 // Keeps a finished answer that takes several slow Picture House calls to work out (film of the
 // week, record of the week) for a few minutes: in this copy of the function, and in deise_settings
-// for the next copy. A change in Jellyfin (e.g. a new "Film of the week") shows within that time.
+// for the next copy. After that time the old answer is still used, and a new one is worked out once the
+// page has gone out, so a change in Jellyfin (e.g. a new "Film of the week") shows on the next visit.
+// An empty answer (Jellyfin too busy to say) never replaces a good one.
 const remembered = new Map<string, { at: number; v: unknown }>();
 async function remember<T>(key: string, ms: number, make: () => Promise<T>): Promise<T> {
   const mem = remembered.get(key);
   if (mem && Date.now() - mem.at < ms) return mem.v as T;
+  const fresh = async () => {
+    const v = await make();
+    if (v == null) return v;
+    const entry = { at: Date.now(), v };
+    remembered.set(key, entry);
+    await setSetting(key, entry);
+    return v;
+  };
   const saved = await getSetting<{ at: number; v: T }>(key).catch(() => null);
-  if (saved && typeof saved.at === "number" && Date.now() - saved.at < ms) {
-    remembered.set(key, saved);
-    return saved.v;
-  }
-  const v = await make();
-  const entry = { at: Date.now(), v };
-  remembered.set(key, entry);
-  await setSetting(key, entry);
-  return v;
+  if (!saved || typeof saved.at !== "number" || saved.v == null) return await fresh();
+  if (Date.now() - saved.at < ms) remembered.set(key, saved);
+  else afterwards(key, fresh);
+  return saved.v;
+}
+
+// Does a slow job after the answer has gone out. "<key>_busy" keeps two copies of the function
+// from asking Jellyfin for the same thing at the same time.
+const JOB_CLAIM = 5 * 60e3;
+const underWay = new Set<string>();
+function afterwards(key: string, make: () => Promise<unknown>) {
+  if (underWay.has(key)) return;
+  underWay.add(key);
+  const job = (async () => {
+    const busy = await getSetting<{ at: number }>(`${key}_busy`);
+    if (busy && Date.now() - busy.at < JOB_CLAIM) return;
+    await setSetting(`${key}_busy`, { at: Date.now() });
+    await make();
+  })().catch((e) => logError(key, null, String(e))).catch(() => {}).finally(() => underWay.delete(key));
+  (globalThis as { EdgeRuntime?: { waitUntil(p: Promise<unknown>): void } }).EdgeRuntime?.waitUntil(job);
 }
 
 // The big lists (library index, artists on the shelves) are read from deise_settings on many
@@ -178,6 +199,24 @@ async function getBigSetting<T>(key: string): Promise<T | null> {
   if (v != null) bigCache.set(key, { at: Date.now(), v });
   return v;
 }
+
+// The two slow lists (films and series; album artists) can take a minute to read when the server is
+// busy: an old copy is used straight away and a new one is fetched afterwards, so no page waits for it.
+const LIST_FRESH = 6 * 3600000;
+async function keptList<T extends { at: number }>(key: string, make: () => Promise<T>): Promise<T> {
+  const cached = await getBigSetting<T>(key);
+  if (!cached) return await make();
+  if (Date.now() - cached.at >= LIST_FRESH) afterwards(key, make);
+  return cached;
+}
+
+// Waits at most ms for a piece of a page, then carries on with `instead`.
+function within<T, U>(ms: number, p: Promise<T>, instead: U): Promise<T | U> {
+  let t = 0;
+  return Promise.race([p, new Promise<U>((ok) => { t = setTimeout(() => ok(instead), ms) as unknown as number; })])
+    .finally(() => clearTimeout(t));
+}
+const PIECE_WAIT = 8000;
 
 // ─── sessions ───────────────────────────────────────────────────────
 type Member = { user_id: string; user_name: string; is_admin: boolean; is_kid: boolean };
@@ -256,9 +295,9 @@ const card = (i: JfItem) => ({
 });
 
 // tmdb id -> Jellyfin item, for films and series in the library (cached for 6 hours)
-async function libraryIndex(): Promise<Record<string, { id: string; name: string }>> {
-  const cached = await getBigSetting<{ at: number; map: Record<string, { id: string; name: string }> }>("library_index");
-  if (cached && Date.now() - cached.at < 6 * 3600000) return cached.map;
+type LibraryIndex = { at: number; map: Record<string, { id: string; name: string }> };
+const libraryIndex = async () => (await keptList<LibraryIndex>("library_index", readLibraryIndex)).map;
+async function readLibraryIndex(): Promise<LibraryIndex> {
   const res = await jf("/Items?Recursive=true&IncludeItemTypes=Movie,Series&Fields=ProviderIds&EnableImages=false&EnableUserData=false");
   if (!res.ok) throw new Error(`library ${res.status}`);
   const { Items } = await res.json() as { Items: JfItem[] };
@@ -267,9 +306,10 @@ async function libraryIndex(): Promise<Record<string, { id: string; name: string
     const t = i.ProviderIds?.Tmdb;
     if (t) map[`${i.Type === "Series" ? "tv" : "movie"}:${t}`] = { id: i.Id, name: i.Name };
   }
-  await setSetting("library_index", { at: Date.now(), map });
+  const out = { at: Date.now(), map };
+  await setSetting("library_index", out);
   bigCache.delete("library_index");
-  return map;
+  return out;
 }
 
 function isoWeek(d = new Date()) {
@@ -346,21 +386,25 @@ async function home(m: Member) {
     music(m).catch(async (e) => { await logError("music", m.user_name, String(e)); return null; }),
   ]);
   const [feat, latestRes, notices, reqs, picks] = await Promise.all([
-    featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }),
-    jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`),
+    within(PIECE_WAIT, featured().catch(async (e) => { await logError("featured", m.user_name, String(e)); return null; }), null),
+    within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items/Latest?Limit=30&IncludeItemTypes=Movie,Series,Episode&GroupItems=true&EnableImages=true`), null),
     db.from("deise_notices").select("id, body, created_at, show_until").order("created_at", { ascending: false }).limit(10),
     db.from("deise_requests").select("id, user_id, user_name, tmdb_id, mbid, media_type, title, year, poster_path, status, created_at, parts")
       .order("created_at", { ascending: false }).limit(60),
     db.from("deise_picks").select("item_id, item_name, user_id").limit(2000),
   ]);
 
-  const recent: ReturnType<typeof card>[] = [];
-  if (latestRes.ok) {
+  let recent: ReturnType<typeof card>[] = [];
+  if (latestRes?.ok) {
     const seen = new Set<string>();
     for (const i of await latestRes.json() as JfItem[]) {
       const c = card(i);
       if (!seen.has(c.id)) { seen.add(c.id); recent.push(c); }
     }
+    if (recent.length) await setSetting(`latest:${m.user_id}`, recent);
+  } else {
+    // Jellyfin is too busy to say: show what this member saw last time
+    recent = await getSetting<typeof recent>(`latest:${m.user_id}`).catch(() => null) ?? [];
   }
 
   // Approved requests that have since arrived in the library become "ready"
@@ -395,8 +439,8 @@ async function home(m: Member) {
   let shownPicks = Object.values(tally).sort((a, b) => b.votes - a.votes);
   const ids = [...new Set([...(feat ? [feat.id] : []), ...shownPicks.slice(0, 40).map((p) => p.id)])];
   if (ids.length) {
-    const vis = await jf(`/Users/${m.user_id}/Items?Ids=${ids.join(",")}&EnableImages=false&EnableUserData=false`);
-    const allowed = vis.ok ? new Set(((await vis.json()) as { Items: JfItem[] }).Items.map((i) => i.Id)) : new Set<string>();
+    const vis = await within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items?Ids=${ids.join(",")}&EnableImages=false&EnableUserData=false`), null);
+    const allowed = vis?.ok ? new Set(((await vis.json()) as { Items: JfItem[] }).Items.map((i) => i.Id)) : new Set<string>();
     if (feat && !allowed.has(feat.id)) shownFeat = null;
     shownPicks = shownPicks.filter((p) => allowed.has(p.id));
   }
@@ -578,9 +622,9 @@ async function musicLibraryId(): Promise<string | null> {
 }
 
 // MusicBrainz ids and lower-case names of the album artists on the shelves (cached for 6 hours)
-async function musicIndex(): Promise<{ mbids: string[]; names: string[] }> {
-  const cached = await getBigSetting<{ at: number; mbids: string[]; names: string[] }>("music_index");
-  if (cached && Date.now() - cached.at < 6 * 3600000) return cached;
+type MusicIndex = { at: number; mbids: string[]; names: string[] };
+const musicIndex = () => keptList<MusicIndex>("music_index", readMusicIndex);
+async function readMusicIndex(): Promise<MusicIndex> {
   const lib = await musicLibraryId();
   const res = await jf(`/Artists/AlbumArtists?Fields=ProviderIds&EnableImages=false&EnableUserData=false${lib ? `&ParentId=${lib}` : ""}`);
   if (!res.ok) throw new Error(`album artists ${res.status}`);
@@ -652,15 +696,15 @@ async function music(m: Member) {
   const lib = await musicLibraryId();
   if (!lib) return null;
   const [recentRes, record, open, listKey, scanKey, list] = await Promise.all([
-    jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`),
-    recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }),
+    within(PIECE_WAIT, jf(`/Users/${m.user_id}/Items?ParentId=${lib}&Recursive=true&IncludeItemTypes=MusicAlbum&SortBy=DateCreated&SortOrder=Descending&Limit=16&EnableUserData=false`), null),
+    within(PIECE_WAIT, recordOfWeek(lib).catch(async (e) => { await logError("record", m.user_name, String(e)); return null; }), null),
     getSetting<boolean>("music_requests_open"),
     m.is_admin ? lidarrListKey() : Promise.resolve(null),
     m.is_admin ? factsKey() : Promise.resolve(null),
     // the version of the night's song list, so the page knows whether its copy is current
     db.from("deise_music_list").select("ver").eq("id", 1).maybeSingle().then((r) => r.data?.ver ?? null, () => null),
   ]);
-  const recent = recentRes.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
+  const recent = recentRes?.ok ? (await recentRes.json() as { Items: JfItem[] }).Items.map(album) : [];
   return {
     library: lib, record, recent,
     requestsOpen: open !== false,
