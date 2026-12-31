@@ -327,6 +327,12 @@ async function itemDetails(id: string): Promise<JfItem | null> {
   return Items[0] ?? null;
 }
 
+// True only when Jellyfin answers and doesn't have it (deleted, or replaced by a better copy with a new id)
+async function itemGone(id: string): Promise<boolean> {
+  const res = await jf(`/Items?Ids=${encodeURIComponent(id)}&EnableImages=false&EnableUserData=false`);
+  return res.ok && !((await res.json()) as { Items: JfItem[] }).Items.length;
+}
+
 // 1) anything in the "Film of the week" collection, 2) this week's most popular film on TMDb that's in
 // the library, 3) the newest film added. Worked out once a week, except the collection, checked each time.
 const featured = () => remember("featured_now", 10 * 60e3, featuredNow);
@@ -344,7 +350,7 @@ async function featuredNow() {
   if (!pick) {
     const week = isoWeek();
     const cached = await getSetting<{ week: string; id: string; why: string }>("featured");
-    if (cached?.week === week) { pick = cached.id; why = cached.why; }
+    if (cached?.week === week && !(await itemGone(cached.id))) { pick = cached.id; why = cached.why; }
     else {
       const lib = await libraryIndex();
       if (TMDB_READ_TOKEN) {
@@ -352,8 +358,11 @@ async function featuredNow() {
           const tr = await tmdb(`/3/trending/movie/week?language=en-GB&page=${page}`);
           if (!tr.ok) break;
           const { results } = await tr.json() as { results: Array<{ id: number }> };
-          const hit = results.find((r) => lib[`movie:${r.id}`]);
-          if (hit) { pick = lib[`movie:${hit.id}`].id; why = "Trending this week"; break; }
+          for (const r of results) {
+            const hit = lib[`movie:${r.id}`];
+            if (hit && !(await itemGone(hit.id))) { pick = hit.id; why = "Trending this week"; break; }
+          }
+          if (pick) break;
         }
       }
       if (!pick) {
